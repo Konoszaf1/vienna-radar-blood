@@ -27,7 +27,7 @@ jobs:
           mkdir -p "$HOME/.blood/0.0.26" "$HOME/.blood/bin"
           gh release download v0.0.26 -R anomalyco/blood -p 'blood-0.0.26-linux-x86_64.tar.gz' -p 'SHA256SUMS.txt' -D /tmp
           (cd /tmp && grep 'blood-0.0.26-linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c -)
-          tar -xzf /tmp/blood-0.0.26-linux-x86_64.tar.gz -C "$HOME/.blood/0.0.26" --strip-components=1
+          tar -xzf /tmp/blood-0.0.26-linux-x86_64.tar.gz -C "$HOME/.blood/0.0.26"
           ln -sf "$HOME/.blood/0.0.26/blood" "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
