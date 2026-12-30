@@ -1,0 +1,28 @@
+/// Static site builder for GitHub Pages (SSR pre-rendering + hashed assets).
+Package {
+    name: "vienna_site"
+    src: "."
+    entry: "vienna_site.main"
+    caps: [.Fs, .Stdio, .Env, .Clock]
+    deps: [
+        Dep {
+            name: "web",
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git",
+                rev: "84b98590412bd3a321cf437b4eb7f6838eec04ff",
+                path: "pkg/web",
+            },
+        }
+        Dep {
+            name: "web_build",
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git",
+                rev: "84b98590412bd3a321cf437b4eb7f6838eec04ff",
+                path: "pkg/web_build",
+            },
+            caps: [.Fs, .Stdio],
+        }
+        Dep { name: "vienna_core" }
+        Dep { name: "vienna_ui" }
+    ]
+}

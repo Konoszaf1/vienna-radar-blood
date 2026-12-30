@@ -1,0 +1,126 @@
+/// CLI entry point for vienna_pipeline:
+///   vienna-pipeline validate   — verify public/jobs.json invariants
+///   vienna-pipeline history    — append today's snapshot to public/job-history.json
+///   vienna-pipeline scrape     — run ATS + karriere.at + LinkedIn guest scrapers & reconcile
+///   vienna-pipeline verify     — run HTTP liveness checks & 2-strike dead-job pruning
+///   vienna-pipeline run-all    — full daily pipeline (scrape -> verify -> validate -> history)
+namespace vienna_pipeline
+
+priv fn now_utc_strings() -> (str, str) needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let ms = ns / 1_000_000
+    let day = ms / vienna_core.DAY_MS
+    let day_str = vienna_core.format_day_key(day)
+    let rem_sec = (ms / 1000) % 86400
+    let hh = rem_sec / 3600
+    let mm = (rem_sec % 3600) / 60
+    let ss = rem_sec % 60
+    let ph = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let pm = if mm < 10 { "0${mm}" } else { "${mm}" }
+    let ps = if ss < 10 { "0${ss}" } else { "${ss}" }
+    ("${day_str}T${ph}:${pm}:${ps}Z", day_str)
+}
+
+priv fn load_jobs_feed(path: str) -> vienna_core.JobsFeed needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch { _ => return vienna_core.JobsFeed {} }
+    std.json.decode<vienna_core.JobsFeed>(txt) catch { _ => vienna_core.JobsFeed {} }
+}
+
+priv fn load_history(path: str) -> vienna_core.JobHistory needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch { _ => return vienna_core.JobHistory {} }
+    std.json.decode<vienna_core.JobHistory>(txt) catch { _ => vienna_core.JobHistory {} }
+}
+
+priv fn load_ats_registry(path: str) -> AtsRegistry needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch { _ => return AtsRegistry {} }
+    std.json.decode<AtsRegistry>(txt) catch { _ => AtsRegistry {} }
+}
+
+priv fn run_cmd(cmd: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let (now_iso, day_str) = now_utc_strings()
+    let jobs_path = "public/jobs.json"
+    let hist_path = "public/job-history.json"
+    let ats_path = "config/ats-boards.json"
+
+    if cmd == "validate" {
+        let feed = load_jobs_feed(jobs_path)
+        let errs = validate_feed_invariants(feed)
+        if errs.is_empty() {
+            std.sys.Stdio.write_out("validate: OK (${feed.jobs.len()} jobs)\n")?
+            return true
+        }
+        for i in 0..errs.len() { std.sys.Stdio.eprintln("validate error: ${errs[i]}") }
+        return false
+    }
+
+    if cmd == "history" {
+        let feed = load_jobs_feed(jobs_path)
+        let hist = load_history(hist_path)
+        let next_hist = update_history_snapshots(move hist, feed.jobs, day_str)
+        write_json_atomic(hist_path, next_hist)?
+        std.sys.Stdio.write_out("history: updated ${day_str} (${feed.jobs.len()} jobs)\n")?
+        return true
+    }
+
+    let feed = load_jobs_feed(jobs_path)
+
+    if cmd == "scrape" || cmd == "run-all" {
+        let reg = load_ats_registry(ats_path)
+        let ats_res = scrape_ats_boards(reg.boards, now_iso)
+        let board_res = scrape_public_boards(now_iso)
+
+        let incoming: Vec<vienna_core.Job> = []
+        for i in 0..ats_res.jobs.len() { incoming.push(ats_res.jobs[i].clone()) }
+        for i in 0..board_res.jobs.len() { incoming.push(board_res.jobs[i].clone()) }
+
+        let reconciled = reconcile_jobs(feed.jobs, incoming, now_iso)
+        feed.jobs = move reconciled
+        feed.last_updated = .Some(now_iso.clone())
+        let hmap = board_res.health
+        hmap.insert("vienna-ats", vienna_core.SourceHealthEntry {
+            status: if ats_res.ok_boards > 0 { "healthy" } else { "error" },
+            count: ats_res.jobs.len().to_i64(),
+            error: .None,
+        })
+        feed.source_health = move hmap
+        feed.partial = ats_res.ok_boards == 0
+        std.sys.Stdio.write_out("scrape: ats=${ats_res.jobs.len()} (ok=${ats_res.ok_boards}, fail=${ats_res.failed_boards}) boards=${board_res.jobs.len()} total=${feed.jobs.len()}\n")?
+    }
+
+    if cmd == "verify" || cmd == "run-all" {
+        let vres = verify_jobs_live(feed.jobs, now_iso)
+        feed.jobs = vres.alive
+        feed.last_verified = .Some(now_iso.clone())
+        if !feed.partial {
+            feed.last_fully_successful_at = .Some(now_iso.clone())
+        }
+        std.sys.Stdio.write_out("verify: alive=${feed.jobs.len()} pruned=${vres.pruned.len()}\n")?
+    }
+
+    let errs = validate_feed_invariants(feed)
+    if !errs.is_empty() {
+        for i in 0..errs.len() { std.sys.Stdio.eprintln("invariant error: ${errs[i]}") }
+        return false
+    }
+
+    write_json_atomic(jobs_path, feed)?
+    let hist = load_history(hist_path)
+    let next_hist = update_history_snapshots(move hist, feed.jobs, day_str)
+    write_json_atomic(hist_path, next_hist)?
+    std.sys.Stdio.write_out("done: wrote ${feed.jobs.len()} validated jobs & history snapshot ${day_str}\n")?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "validate" }
+        let ok = try { run_cmd(cmd)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("vienna_pipeline failed: ${e}")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

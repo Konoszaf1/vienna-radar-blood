@@ -1,0 +1,336 @@
+/// Pure market analytics aggregations for AnalyticsView charts & KPI cards.
+namespace vienna_core
+
+pub fn median_i64(values: [i64]) -> Option<i64> {
+    if values.is_empty() { return .None }
+    let sorted: Vec<i64> = []
+    for i in 0..values.len() { sorted.push(values[i]) }
+    sorted.sort()
+    let n = sorted.len()
+    let mid = n / 2
+    if n % 2 == 0 {
+        .Some((sorted[mid - 1] + sorted[mid] + 1) / 2)
+    } else {
+        .Some(sorted[mid])
+    }
+}
+
+pub fn listings_over_time(first_seen_map: Map<str, str>) -> (Vec<LinePoint>, i64) {
+    let buckets: Map<i64, i64> = Map.new()
+    let min_day: Option<i64> = .None
+    let max_day: Option<i64> = .None
+    let keys = first_seen_map.keys_view()
+    for i in 0..keys.len() {
+        if first_seen_map.lookup(keys[i]) is .Some(ts) {
+            if parse_iso_ms(ts) is .Some(ms) {
+                let d = if ms >= 0 { ms / DAY_MS } else { (ms - DAY_MS + 1) / DAY_MS }
+                let cur = buckets.lookup(d) ?? 0
+                buckets.insert(d, cur + 1)
+                min_day = match min_day { .Some(p) => .Some(if d < p { d } else { p }), .None => .Some(d) }
+                max_day = match max_day { .Some(p) => .Some(if d > p { d } else { p }), .None => .Some(d) }
+            }
+        }
+    }
+    let .Some(start) = min_day else { return ([], 0) }
+    let .Some(end) = max_day else { return ([], 0) }
+    let points: Vec<LinePoint> = []
+    let total: i64 = 0
+    let d = start
+    // Guard against bogus historical dates creating huge dense arrays (> 1095 days)
+    let span_start = if end - start > 1095 { end - 1095 } else { start }
+    d = span_start
+    while d <= end {
+        let n = buckets.lookup(d) ?? 0
+        total += n
+        points.push(LinePoint { x: format_day_key(d), y: total, delta: n })
+        d += 1
+    }
+    (points, total)
+}
+
+pub fn active_listings_over_time(
+    history: JobHistory,
+    jobs: [Job],
+    first_seen_map: Map<str, str>,
+    current_snapshot_date: Option<str>,
+    now_ms: i64,
+) -> Vec<LinePoint> {
+    let by_date: Map<str, i64> = Map.new()
+    for i in 0..history.snapshots.len() {
+        let s = history.snapshots[i]
+        if day_key_of(s.date) is .Some(dk) && s.active_jobs >= 0 {
+            by_date.insert(move dk, s.active_jobs)
+        }
+    }
+    if !by_date.is_empty() {
+        if current_snapshot_date is .Some(csd) {
+            if day_key_of(csd) is .Some(dk) {
+                by_date.insert(move dk, jobs.len().to_i64())
+            }
+        }
+        let dkeys = by_date.keys_view().to_vec()
+        dkeys.sort_by { a, b => cmp_str_asc(a, b) }
+        let pts: Vec<LinePoint> = []
+        for i in 0..dkeys.len() {
+            let dk = dkeys[i]
+            pts.push(LinePoint { x: dk.clone(), y: by_date.lookup(dk) ?? 0, delta: 0 })
+        }
+        return pts
+    }
+
+    // Fallback: reconstruct from live jobs
+    let live_map: Map<str, str> = Map.new()
+    let now_day = format_day_key(now_ms / DAY_MS)
+    for i in 0..jobs.len() {
+        let url = jobs[i].url
+        if url.is_empty() { continue }
+        let ts = first_seen_map.lookup(url) ?? now_day.clone()
+        live_map.insert(url.clone(), move ts)
+    }
+    let (pts, _) = listings_over_time(live_map)
+    pts
+}
+
+priv fn sort_desc_top(move items: Vec<ChartDatum>, limit: u64) -> Vec<ChartDatum> {
+    items.sort_by { a, b =>
+        if b.value > a.value { return .Greater }
+        if b.value < a.value { return .Less }
+        cmp_str_ci(a.name, b.name)
+    }
+    if limit > 0 && items.len() > limit {
+        items.slice(0, limit)
+    } else {
+        items
+    }
+}
+
+pub fn top_employers(entries: [CompanyEntry], limit: u64 = 10) -> Vec<ChartDatum> {
+    let items: Vec<ChartDatum> = []
+    for i in 0..entries.len() {
+        let n = entries[i].open_roles.len().to_i64()
+        if n > 0 {
+            items.push(ChartDatum { name: entries[i].name.clone(), key: entries[i].id.clone(), value: n })
+        }
+    }
+    sort_desc_top(move items, limit)
+}
+
+pub fn lang_req_breakdown(entries: [CompanyEntry]) -> Vec<ChartDatum> {
+    let c_def: i64 = 0
+    let c_deb: i64 = 0
+    let c_en: i64 = 0
+    for i in 0..entries.len() {
+        let l = entries[i].lang_req
+        if l == "de-fluent" { c_def += 1 }
+        else if l == "de-basic" { c_deb += 1 }
+        else if l == "en" { c_en += 1 }
+    }
+    [
+        ChartDatum { name: "Fluent German", key: "de-fluent", value: c_def },
+        ChartDatum { name: "Basic German", key: "de-basic", value: c_deb },
+        ChartDatum { name: "English / accessible", key: "en", value: c_en },
+    ]
+}
+
+pub fn salary_tier_breakdown(entries: [CompanyEntry], salary_map: Map<str, CompanySalary>) -> Vec<ChartDatum> {
+    let b_hi: i64 = 0
+    let b_mh: i64 = 0
+    let b_md: i64 = 0
+    let b_lo: i64 = 0
+    let b_un: i64 = 0
+    for i in 0..entries.len() {
+        let s_opt: Option<i64> = if salary_map.lookup(entries[i].id) is .Some(cs) { cs.best } else { .None }
+        match s_opt {
+            .None => { b_un += 1 }
+            .Some(s) if s >= 70 => { b_hi += 1 }
+            .Some(s) if s >= 60 => { b_mh += 1 }
+            .Some(s) if s >= 55 => { b_md += 1 }
+            .Some(_) => { b_lo += 1 }
+        }
+    }
+    [
+        ChartDatum { name: "≥ €70k", key: "high", value: b_hi },
+        ChartDatum { name: "€60–69k", key: "midhi", value: b_mh },
+        ChartDatum { name: "€55–59k", key: "mid", value: b_md },
+        ChartDatum { name: "< €55k", key: "low", value: b_lo },
+        ChartDatum { name: "Unknown", key: "none", value: b_un },
+    ]
+}
+
+pub fn top_tech_stack(entries: [CompanyEntry], limit: u64 = 10) -> Vec<ChartDatum> {
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..entries.len() {
+        let st = entries[i].tech_stack
+        for j in 0..st.len() {
+            let cur = counts.lookup(st[j]) ?? 0
+            counts.insert(st[j].clone(), cur + 1)
+        }
+    }
+    let items: Vec<ChartDatum> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        items.push(ChartDatum { name: k.clone(), key: k.clone(), value: counts.lookup(k) ?? 0 })
+    }
+    sort_desc_top(move items, limit)
+}
+
+pub fn district_breakdown(entries: [CompanyEntry]) -> Vec<ChartDatum> {
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..entries.len() {
+        let d = entries[i].district.trim()
+        let key = if d.is_empty() { "Unknown" } else { d }
+        let cur = counts.lookup(key) ?? 0
+        counts.insert(move key, cur + 1)
+    }
+    let items: Vec<ChartDatum> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        items.push(ChartDatum { name: k.clone(), key: k.clone(), value: counts.lookup(k) ?? 0 })
+    }
+    sort_desc_top(move items, 0)
+}
+
+priv fn month_short(m: i64) -> str {
+    if m == 1 { "Jan" } else if m == 2 { "Feb" } else if m == 3 { "Mar" }
+    else if m == 4 { "Apr" } else if m == 5 { "May" } else if m == 6 { "Jun" }
+    else if m == 7 { "Jul" } else if m == 8 { "Aug" } else if m == 9 { "Sep" }
+    else if m == 10 { "Oct" } else if m == 11 { "Nov" } else { "Dec" }
+}
+
+priv fn monday_epoch_day(epoch_day: i64) -> i64 {
+    // 1970-01-01 was Thursday (day 3 where Mon=0..Sun=6)
+    let wd = (epoch_day + 3) % 7
+    let norm_wd = if wd < 0 { wd + 7 } else { wd }
+    epoch_day - norm_wd
+}
+
+priv fn format_week_range(mon_day: i64) -> str {
+    let mon = civil_from_days(mon_day)
+    let sun = civil_from_days(mon_day + 6)
+    let sm = month_short(mon.month)
+    let em = month_short(sun.month)
+    if sm == em { "${sm} ${mon.day}–${sun.day}" } else { "${sm} ${mon.day}–${em} ${sun.day}" }
+}
+
+pub fn weekly_new_listings(first_seen_map: Map<str, str>) -> Vec<ChartDatum> {
+    let buckets: Map<i64, i64> = Map.new()
+    let min_mon: Option<i64> = .None
+    let max_mon: Option<i64> = .None
+    let keys = first_seen_map.keys_view()
+    for i in 0..keys.len() {
+        if first_seen_map.lookup(keys[i]) is .Some(ts) {
+            if parse_iso_ms(ts) is .Some(ms) {
+                let d = if ms >= 0 { ms / DAY_MS } else { (ms - DAY_MS + 1) / DAY_MS }
+                let mon = monday_epoch_day(d)
+                let cur = buckets.lookup(mon) ?? 0
+                buckets.insert(mon, cur + 1)
+                min_mon = match min_mon { .Some(p) => .Some(if mon < p { mon } else { p }), .None => .Some(mon) }
+                max_mon = match max_mon { .Some(p) => .Some(if mon > p { mon } else { p }), .None => .Some(mon) }
+            }
+        }
+    }
+    let .Some(start) = min_mon else { return [] }
+    let .Some(end) = max_mon else { return [] }
+    let out: Vec<ChartDatum> = []
+    let cur = if end - start > 364 { end - 364 } else { start }
+    while cur <= end {
+        let lbl = format_week_range(cur)
+        out.push(ChartDatum { name: lbl.clone(), key: lbl, value: buckets.lookup(cur) ?? 0 })
+        cur += 7
+    }
+    out
+}
+
+priv fn url_host(raw: str) -> str {
+    let s = raw.trim()
+    let start: u64 = if s.starts_with("https://") { 8 } else if s.starts_with("http://") { 7 } else { return "Other" }
+    let end = s.find_from("/", start) ?? s.len()
+    let host = lower_utf8(s[start..end])
+    if host.contains("karriere.at") { return "karriere.at" }
+    if host.contains("linkedin.com") { return "LinkedIn" }
+    if host.contains("greenhouse.io") { return "Greenhouse ATS" }
+    if host.contains("lever.co") { return "Lever ATS" }
+    if host.contains("ashbyhq.com") { return "Ashby ATS" }
+    if host.contains("smartrecruiters.com") { return "SmartRecruiters" }
+    if host.contains("personio.") { return "Personio ATS" }
+    if host.starts_with("www.") { return host[4..host.len()].clone() }
+    if host.is_empty() { "Other" } else { host }
+}
+
+pub fn source_breakdown(jobs: [Job]) -> Vec<ChartDatum> {
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..jobs.len() {
+        if jobs[i].url.is_empty() { continue }
+        let name = url_host(jobs[i].url)
+        let cur = counts.lookup(name) ?? 0
+        counts.insert(move name, cur + 1)
+    }
+    let items: Vec<ChartDatum> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        items.push(ChartDatum { name: k.clone(), key: k.clone(), value: counts.lookup(k) ?? 0 })
+    }
+    sort_desc_top(move items, 0)
+}
+
+pub fn track_breakdown(jobs: [Job]) -> Vec<ChartDatum> {
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..jobs.len() {
+        let id = resolve_role_track(jobs[i])
+        let lbl = track_label(id)
+        let cur = counts.lookup(lbl) ?? 0
+        counts.insert(move lbl, cur + 1)
+    }
+    let items: Vec<ChartDatum> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        items.push(ChartDatum { name: k.clone(), key: k.clone(), value: counts.lookup(k) ?? 0 })
+    }
+    sort_desc_top(move items, 0)
+}
+
+pub fn market_pulse(history: JobHistory) -> MarketPulse {
+    if history.snapshots.is_empty() { return MarketPulse {} }
+    let sorted = history.snapshots.clone()
+    sorted.sort_by { a, b => cmp_str_asc(a.date, b.date) }
+    let current = sorted[sorted.len() - 1]
+    let .Some(cur_ms) = parse_iso_ms(current.date) else {
+        return MarketPulse {
+            current_jobs: .Some(current.active_jobs),
+            current_companies: .Some(current.active_companies),
+            ..MarketPulse {}
+        }
+    }
+    let target_ms = cur_ms - 7 * DAY_MS
+    let best_idx: Option<u64> = .None
+    let best_diff: i64 = 9_000_000_000_000
+    for i in 0..(sorted.len() - 1) {
+        if parse_iso_ms(sorted[i].date) is .Some(s_ms) {
+            let diff = if s_ms > target_ms { s_ms - target_ms } else { target_ms - s_ms }
+            if diff < best_diff {
+                best_diff = diff
+                best_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(wi) = best_idx else {
+        return MarketPulse {
+            current_jobs: .Some(current.active_jobs),
+            current_companies: .Some(current.active_companies),
+            ..MarketPulse {}
+        }
+    }
+    let wa = sorted[wi]
+    MarketPulse {
+        week_ago_jobs: .Some(wa.active_jobs),
+        current_jobs: .Some(current.active_jobs),
+        jobs_delta: .Some(current.active_jobs - wa.active_jobs),
+        week_ago_companies: .Some(wa.active_companies),
+        current_companies: .Some(current.active_companies),
+        companies_delta: .Some(current.active_companies - wa.active_companies),
+    }
+}

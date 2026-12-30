@@ -1,0 +1,315 @@
+/// Company grouping, multi-criteria filtering, and deterministic sorting.
+namespace vienna_core
+
+priv fn dominant_lang(roles: [Job], fallback: str) -> str {
+    if roles.is_empty() { return if fallback.is_empty() { "unknown" } else { fallback.clone() } }
+    let c_def: u64 = 0
+    let c_deb: u64 = 0
+    let c_en: u64 = 0
+    let c_unk: u64 = 0
+    for i in 0..roles.len() {
+        let l = roles[i].lang_req
+        if l == "de-fluent" { c_def += 1 }
+        else if l == "de-basic" { c_deb += 1 }
+        else if l == "en" { c_en += 1 }
+        else { c_unk += 1 }
+    }
+    let best = "unknown"
+    let best_c = c_unk
+    if c_en >= best_c && c_en > 0 { best = "en"; best_c = c_en }
+    if c_deb >= best_c && c_deb > 0 { best = "de-basic"; best_c = c_deb }
+    if c_def >= best_c && c_def > 0 { best = "de-fluent" }
+    best
+}
+
+pub fn group_companies(
+    jobs: [Job],
+    first_seen_map: Map<str, str>,
+    locations_cache: Map<str, LocationEntry>,
+    location_overrides: Map<str, LocationEntry>,
+) -> Vec<CompanyEntry> {
+    let groups: Map<str, Vec<Job>> = Map.new()
+    for i in 0..jobs.len() {
+        let j = jobs[i].clone()
+        let derived = derive_job_company(j)
+        j.source_company = j.company.clone()
+        j.company = derived
+        j.track = resolve_role_track(j)
+        if j.first_seen_at.is_none() {
+            j.first_seen_at = first_seen_map.lookup(j.url)
+        }
+        let key = normalize_company_name(j.company)
+        let list = groups.lookup(key) ?? []
+        list.push(move j)
+        groups.insert(move key, move list)
+    }
+
+    let entries: Vec<CompanyEntry> = []
+    let keys = groups.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(roles) = groups.lookup(key) else { continue }
+        if roles.is_empty() { continue }
+        let display_name = roles[0].company.clone()
+        for r_i in 1..roles.len() {
+            if roles[r_i].company.len() > display_name.len() {
+                display_name = roles[r_i].company.clone()
+            }
+        }
+
+        let first_seen: Option<str> = .None
+        let all_tech: Vec<str> = []
+        let remote_only = true
+        let kununu_rating: Option<f64> = .None
+
+        for r_i in 0..roles.len() {
+            let r = roles[r_i]
+            if listing_date(r).timestamp is .Some(ts) {
+                first_seen = match first_seen {
+                    .Some(prev) => if cmp_str_asc(ts, prev) == Ordering.Greater { .Some(ts) } else { .Some(prev) },
+                    .None => .Some(ts),
+                }
+            }
+            for t_i in 0..r.tech_stack.len() {
+                all_tech.push(r.tech_stack[t_i].clone())
+            }
+            if !is_remote_role(r) { remote_only = false }
+            if kununu_rating.is_none() && r.kununu_score.is_some() {
+                kununu_rating = r.kununu_score
+            }
+        }
+
+        let tech_stack = canonicalize_tech_stack(all_tech)
+        let tracks = resolve_company_tracks(roles)
+        let lang_req = dominant_lang(roles, "unknown")
+        let resolved = resolve_company_location(roles, locations_cache, location_overrides)
+
+        let loc_vals: Vec<str> = []
+        if resolved.address is .Some(a) { loc_vals.push(a.clone()) }
+        if roles[0].zip is .Some(z) { loc_vals.push(z.clone()) }
+        if roles[0].address is .Some(a) { loc_vals.push(a.clone()) }
+        if roles[0].city is .Some(c) { loc_vals.push(c.clone()) }
+        let district = district_label(loc_vals)
+        let address = match resolved.address {
+            .Some(a) => a.clone(),
+            .None => match roles[0].address { .Some(a) => a.clone(), .None => "" },
+        }
+        let id = "co-${key.replace(" ", "-")}"
+        let total = roles.len()
+
+        entries.push(CompanyEntry {
+            id,
+            normalized_key: key.clone(),
+            name: display_name,
+            district,
+            address,
+            lat: resolved.lat,
+            lng: resolved.lng,
+            location_source: resolved.source,
+            kununu_rating,
+            tech_stack,
+            job_url: roles[0].url.clone(),
+            lang_req,
+            primary_track: tracks.primary,
+            tracks: tracks.all,
+            open_roles: move roles,
+            first_seen,
+            remote_only,
+            matching_role_count: total,
+            total_role_count: total,
+            matching_salary_best: .None,
+        })
+    }
+    entries
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FilterParams {
+    pub search: str = ""
+    pub track: str = "all"
+    pub lang: str = "all"
+    pub sort_by: str = "name"
+    pub salary_min: Option<i64> = .None
+    pub salary_max: Option<i64> = .None
+    pub recency: str = "all"
+    pub tier: str = "all"
+    pub pipeline: str = "all"
+    pub max_commute_km: Option<f64> = .None
+}
+
+pub fn FilterParams.has_active(f: FilterParams) -> bool {
+    !f.search.trim().is_empty()
+        || f.track != "all"
+        || f.lang != "all"
+        || f.salary_min.is_some()
+        || f.salary_max.is_some()
+        || f.recency != "all"
+        || f.tier != "all"
+        || f.pipeline != "all"
+        || f.max_commute_km.is_some()
+}
+
+priv fn role_estimate_for(sal_opt: Option<CompanySalary>, role: Job, idx: u64) -> Option<i64> {
+    let .Some(sal) = sal_opt else { return .None }
+    for i in 0..sal.roles.len() {
+        let rs = sal.roles[i]
+        if (!role.id.is_empty() && rs.id == role.id) || (!role.url.is_empty() && rs.url == role.url) {
+            return .Some(rs.range.target)
+        }
+    }
+    if idx < sal.roles.len() {
+        return .Some(sal.roles[idx].range.target)
+    }
+    sal.best
+}
+
+pub fn filter_and_sort(
+    companies: [CompanyEntry],
+    params: FilterParams,
+    salary_map: Map<str, CompanySalary>,
+    pipeline_map: Map<str, PipelineEntry>,
+    commute_map: Map<str, CommuteInfo>,
+    match_map: Map<str, CareerMove>,
+    reviews_map: Map<str, CompanyReviews>,
+    now_ms: i64,
+) -> Vec<CompanyEntry> {
+    let query = lower_utf8(params.search.trim())
+    let out: Vec<CompanyEntry> = []
+
+    for i in 0..companies.len() {
+        let c = companies[i]
+        let status = match pipeline_map.lookup(c.id) {
+            .Some(pe) => pe.status,
+            .None => "none",
+        }
+        if params.pipeline == "shortlisted" && status != "saved" && status != "applied" && status != "interview" { continue }
+        if params.pipeline == "saved" && status != "saved" { continue }
+        if params.pipeline == "applied" && status != "applied" { continue }
+        if params.pipeline == "interview" && status != "interview" { continue }
+        if params.pipeline == "active" && status == "dismissed" { continue }
+
+        if params.tier != "all" {
+            let (tier, rel) = match match_map.lookup(c.id) {
+                .Some(m) => (m.company_value.tier.clone(), m.company_value.relationship.clone()),
+                .None => ("B", "none"),
+            }
+            if params.tier == "top" && tier != "S" && tier != "A" { continue }
+            if params.tier == "hide-avoid" && (tier == "Avoid" || rel == "current" || rel == "alumni") { continue }
+        }
+
+        if params.max_commute_km is .Some(limit_km) {
+            let cm_opt = commute_map.lookup(c.id)
+            let is_rem = c.remote_only || (if cm_opt is .Some(cm) { cm.tier == "remote" } else { false })
+            if !is_rem {
+                let ok = if cm_opt is .Some(cm) && cm.distance_km is .Some(d) { d <= limit_km } else { false }
+                if !ok { continue }
+            }
+        }
+
+        let comp_hay = lower_utf8("${c.name} ${c.district} ${std.text.join(c.tech_stack, " ")}")
+        let company_matches_search = query.is_empty() || comp_hay.contains(query)
+
+        let sal_opt = salary_map.lookup(c.id)
+        let matching_roles: Vec<Job> = []
+        let best_matching_sal: Option<i64> = .None
+        let newest_ts: Option<str> = .None
+
+        for r_i in 0..c.open_roles.len() {
+            let role = c.open_roles[r_i]
+            if params.track != "all" && resolve_role_track(role) != params.track { continue }
+            if !query.is_empty() && !company_matches_search {
+                let r_hay = lower_utf8("${role.title} ${role.company} ${role.source} ${role.city ?? ""} ${role.address ?? ""} ${std.text.join(role.tech_stack, " ")}")
+                if !r_hay.contains(query) { continue }
+            }
+            let rl = if role.lang_req.is_empty() { "unknown" } else { role.lang_req.clone() }
+            if params.lang == "de-fluent" && rl != "de-fluent" { continue }
+            if params.lang == "accessible" && rl != "en" && rl != "de-basic" { continue }
+            if params.lang == "unknown" && rl != "unknown" { continue }
+
+            let est = role_estimate_for(sal_opt, role, r_i)
+            if params.salary_min is .Some(smin) {
+                let .Some(e) = est else { continue }
+                if e < smin { continue }
+            }
+            if params.salary_max is .Some(smax) {
+                let .Some(e) = est else { continue }
+                if e > smax { continue }
+            }
+            if !matches_recency(role, params.recency, now_ms) { continue }
+
+            if est is .Some(e) {
+                best_matching_sal = match best_matching_sal {
+                    .Some(prev) => .Some(if e > prev { e } else { prev }),
+                    .None => .Some(e),
+                }
+            }
+            if listing_date(role).timestamp is .Some(ts) {
+                newest_ts = match newest_ts {
+                    .Some(prev) => if cmp_str_asc(ts, prev) == Ordering.Greater { .Some(ts) } else { .Some(prev) },
+                    .None => .Some(ts),
+                }
+            }
+            matching_roles.push(role.clone())
+        }
+
+        if matching_roles.is_empty() { continue }
+        let tracks = resolve_company_tracks(matching_roles)
+        let entry = c.clone()
+        entry.matching_role_count = matching_roles.len()
+        entry.total_role_count = c.open_roles.len()
+        entry.matching_salary_best = best_matching_sal
+        entry.primary_track = tracks.primary
+        entry.tracks = tracks.all
+        entry.lang_req = dominant_lang(matching_roles, c.lang_req)
+        if newest_ts.is_some() { entry.first_seen = newest_ts }
+        entry.open_roles = move matching_roles
+        out.push(move entry)
+    }
+
+    let sort_by = params.sort_by
+    out.sort_by { a, b =>
+        if sort_by == "newest" {
+            let sa = a.first_seen ?? ""
+            let sb = b.first_seen ?? ""
+            let c = cmp_str_asc(sb, sa)
+            if c != Ordering.Equal { return c }
+            return cmp_str_ci(a.name, b.name)
+        }
+        if sort_by == "salary" {
+            let sa = a.matching_salary_best ?? (if salary_map.lookup(a.id) is .Some(s) { s.best ?? -1 } else { -1 })
+            let sb = b.matching_salary_best ?? (if salary_map.lookup(b.id) is .Some(s) { s.best ?? -1 } else { -1 })
+            if sb > sa { return .Greater }
+            if sb < sa { return .Less }
+            return cmp_str_ci(a.name, b.name)
+        }
+        if sort_by == "rating" {
+            let ra = if reviews_map.lookup(a.id) is .Some(r) && r.composite is .Some(x) { x } else { a.kununu_rating ?? -1.0 }
+            let rb = if reviews_map.lookup(b.id) is .Some(r) && r.composite is .Some(x) { x } else { b.kununu_rating ?? -1.0 }
+            if rb > ra { return .Greater }
+            if rb < ra { return .Less }
+            return cmp_str_ci(a.name, b.name)
+        }
+        if sort_by == "match" {
+            let ma = if match_map.lookup(a.id) is .Some(m) { m.sort_priority } else { -999 }
+            let mb = if match_map.lookup(b.id) is .Some(m) { m.sort_priority } else { -999 }
+            if mb > ma { return .Greater }
+            if mb < ma { return .Less }
+            return cmp_str_ci(a.name, b.name)
+        }
+        if sort_by == "commute" {
+            let da: f64 = if a.remote_only { 0.0 }
+                else if commute_map.lookup(a.id) is .Some(cm) {
+                    if cm.tier == "remote" { 0.0 } else { cm.distance_km ?? 9999.0 }
+                } else { 9999.0 }
+            let db: f64 = if b.remote_only { 0.0 }
+                else if commute_map.lookup(b.id) is .Some(cm) {
+                    if cm.tier == "remote" { 0.0 } else { cm.distance_km ?? 9999.0 }
+                } else { 9999.0 }
+            if da < db { return .Less }
+            if da > db { return .Greater }
+            return cmp_str_ci(a.name, b.name)
+        }
+        cmp_str_ci(a.name, b.name)
+    }
+    out
+}

@@ -1,0 +1,701 @@
+/// Two-axis Career Value & Move evaluation model (Company Strategic Value Tier S..Avoid
+/// + weighted 6-pillar Career Move score with hard red-flag caps).
+namespace vienna_core
+
+pub struct ArchetypeMeta {
+    pub id: str
+    pub label: str
+    pub multiplier: f64
+}
+
+pub fn archetype_meta(id: str) -> ArchetypeMeta {
+    if id == "product-tech" { return ArchetypeMeta { id: "product-tech", label: "Product Tech", multiplier: 1.0 } }
+    if id == "intl-org-rd" { return ArchetypeMeta { id: "intl-org-rd", label: "Int'l Org & R&D", multiplier: 0.95 } }
+    if id == "critical-infra" { return ArchetypeMeta { id: "critical-infra", label: "Critical Infra", multiplier: 0.88 } }
+    if id == "bank-insurance" { return ArchetypeMeta { id: "bank-insurance", label: "Bank / Insurance", multiplier: 0.72 } }
+    if id == "consultancy" { return ArchetypeMeta { id: "consultancy", label: "IT Consultancy", multiplier: 0.50 } }
+    if id == "qa-agency" { return ArchetypeMeta { id: "qa-agency", label: "QA Agency", multiplier: 0.30 } }
+    if id == "recruiter" { return ArchetypeMeta { id: "recruiter", label: "Recruiter", multiplier: 0.15 } }
+    if id == "industrial-hw" { return ArchetypeMeta { id: "industrial-hw", label: "Hardware / Industrial", multiplier: 0.38 } }
+    ArchetypeMeta { id: "unknown", label: "Uncurated Org", multiplier: 0.72 }
+}
+
+pub fn all_archetypes() -> Vec<ArchetypeMeta> {
+    [
+        archetype_meta("product-tech"),
+        archetype_meta("intl-org-rd"),
+        archetype_meta("critical-infra"),
+        archetype_meta("bank-insurance"),
+        archetype_meta("consultancy"),
+        archetype_meta("qa-agency"),
+        archetype_meta("recruiter"),
+        archetype_meta("industrial-hw"),
+        archetype_meta("unknown"),
+    ]
+}
+
+pub struct EvalPresetMeta {
+    pub id: str
+    pub label: str
+    pub description: str
+    pub weights: EvalWeights
+}
+
+pub fn eval_presets() -> Vec<EvalPresetMeta> {
+    [
+        EvalPresetMeta {
+            id: "balanced",
+            label: "Brand-led (Default)",
+            description: "Slight edge to top engineering brands with internal SWE/AI mobility",
+            weights: EvalWeights { company_value: 28, trajectory: 24, cv_synergy: 18, compensation: 15, commute: 10, hygiene: 5 },
+        },
+        EvalPresetMeta {
+            id: "pivot",
+            label: "Fast AI / SWE Pivot",
+            description: "Prioritizes AI/Python/Platform title & engineering ownership over brand",
+            weights: EvalWeights { company_value: 20, trajectory: 34, cv_synergy: 22, compensation: 12, commute: 7, hygiene: 5 },
+        },
+        EvalPresetMeta {
+            id: "comp-wlb",
+            label: "Max Comp & WLB",
+            description: "Prioritizes total compensation, tax-exempt orgs, and short commute",
+            weights: EvalWeights { company_value: 24, trajectory: 13, cv_synergy: 10, compensation: 30, commute: 18, hygiene: 5 },
+        },
+    ]
+}
+
+pub fn preset_weights(id: str) -> EvalWeights {
+    if id == "pivot" {
+        return EvalWeights { company_value: 20, trajectory: 34, cv_synergy: 22, compensation: 12, commute: 7, hygiene: 5 }
+    }
+    if id == "comp-wlb" {
+        return EvalWeights { company_value: 24, trajectory: 13, cv_synergy: 10, compensation: 30, commute: 18, hygiene: 5 }
+    }
+    EvalWeights { company_value: 28, trajectory: 24, cv_synergy: 18, compensation: 15, commute: 10, hygiene: 5 }
+}
+
+pub fn normalize_eval_weights(raw: EvalWeights) -> EvalWeights {
+    let w0 = if raw.company_value >= 0 { raw.company_value } else { 28 }
+    let w1 = if raw.trajectory >= 0 { raw.trajectory } else { 24 }
+    let w2 = if raw.cv_synergy >= 0 { raw.cv_synergy } else { 18 }
+    let w3 = if raw.compensation >= 0 { raw.compensation } else { 15 }
+    let w4 = if raw.commute >= 0 { raw.commute } else { 10 }
+    let w5 = if raw.hygiene >= 0 { raw.hygiene } else { 5 }
+    let sum = w0 + w1 + w2 + w3 + w4 + w5
+    if sum <= 0 {
+        return EvalWeights { company_value: 28, trajectory: 24, cv_synergy: 18, compensation: 15, commute: 10, hygiene: 5 }
+    }
+    let sf = sum.to_f64()
+    let n0 = std.f64.round((w0.to_f64() / sf) * 100.0).to_i64()
+    let n1 = std.f64.round((w1.to_f64() / sf) * 100.0).to_i64()
+    let n2 = std.f64.round((w2.to_f64() / sf) * 100.0).to_i64()
+    let n3 = std.f64.round((w3.to_f64() / sf) * 100.0).to_i64()
+    let n4 = std.f64.round((w4.to_f64() / sf) * 100.0).to_i64()
+    let running = n0 + n1 + n2 + n3 + n4
+    let n5 = if running < 100 { 100 - running } else { 0 }
+    EvalWeights { company_value: n0, trajectory: n1, cv_synergy: n2, compensation: n3, commute: n4, hygiene: n5 }
+}
+
+priv fn merge_intel_entry(move base: CompanyIntelEntry, move over: CompanyIntelEntry) -> CompanyIntelEntry {
+    CompanyIntelEntry {
+        archetype: if over.archetype.is_some() { over.archetype } else { base.archetype },
+        engineering_bar: if over.engineering_bar.is_some() { over.engineering_bar } else { base.engineering_bar },
+        brand_signal: if over.brand_signal.is_some() { over.brand_signal } else { base.brand_signal },
+        mobility_into_swe_ai: if over.mobility_into_swe_ai.is_some() { over.mobility_into_swe_ai } else { base.mobility_into_swe_ai },
+        comp_tier: if over.comp_tier.is_some() { over.comp_tier } else { base.comp_tier },
+        relationship: if over.relationship.is_some() { over.relationship } else { base.relationship },
+        tax_exempt: if over.tax_exempt.is_some() { over.tax_exempt } else { base.tax_exempt },
+        confidence: if over.confidence.is_some() { over.confidence } else { base.confidence },
+        summary: if over.summary.is_some() { over.summary } else { base.summary },
+        website: if over.website.is_some() { over.website } else { base.website },
+        sitelinks: if over.sitelinks.is_some() { over.sitelinks } else { base.sitelinks },
+        sources: if !over.sources.is_empty() { over.sources } else { base.sources },
+    }
+}
+
+pub fn merge_company_intel_registries(
+    auto_reg: Map<str, CompanyIntelEntry>,
+    manual_reg: Map<str, CompanyIntelEntry>,
+) -> Map<str, CompanyIntelEntry> {
+    let merged: Map<str, CompanyIntelEntry> = Map.new()
+    let akeys = auto_reg.keys_view()
+    for i in 0..akeys.len() {
+        let k = akeys[i]
+        if k.starts_with("_") { continue }
+        if auto_reg.lookup(k) is .Some(e) {
+            merged.insert(normalize_company_name(k), move e)
+        }
+    }
+    let mkeys = manual_reg.keys_view()
+    for i in 0..mkeys.len() {
+        let k = mkeys[i]
+        if k.starts_with("_") { continue }
+        if manual_reg.lookup(k) is .Some(over) {
+            let norm = normalize_company_name(k)
+            let combined = match merged.lookup(norm) {
+                .Some(base) => merge_intel_entry(move base, move over),
+                .None => move over,
+            }
+            merged.insert(move norm, move combined)
+        }
+    }
+    merged
+}
+
+priv fn find_intel(reg: Map<str, CompanyIntelEntry>, norm_key: str) -> Option<CompanyIntelEntry> {
+    if reg.is_empty() || norm_key.is_empty() { return .None }
+    if reg.lookup(norm_key) is .Some(e) { return .Some(e) }
+    let keys = reg.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("_") { continue }
+        if normalize_company_name(k) == norm_key { return reg.lookup(k) }
+    }
+    .None
+}
+
+priv fn aggregate_signals(roles: [Job]) -> RoleSignals {
+    let own: Set<str> = Set.new()
+    let ai: Set<str> = Set.new()
+    let code: Set<str> = Set.new()
+    let flags: Set<str> = Set.new()
+    let work_mode = "unknown"
+
+    for i in 0..roles.len() {
+        let r = roles[i]
+        if r.role_signals is .Some(sig) {
+            for j in 0..sig.ownership.len() { let _ = own.insert(sig.ownership[j].clone()) }
+            for j in 0..sig.ai_depth.len() { let _ = ai.insert(sig.ai_depth[j].clone()) }
+            for j in 0..sig.coding_depth.len() { let _ = code.insert(sig.coding_depth[j].clone()) }
+            for j in 0..sig.red_flags.len() { let _ = flags.insert(sig.red_flags[j].clone()) }
+            if !sig.work_mode.is_empty() && sig.work_mode != "unknown" && work_mode == "unknown" {
+                work_mode = sig.work_mode.clone()
+            }
+        }
+        let tl = lower_utf8(r.title)
+        if has_any_word_lower(tl, ["freelance", "freelancer", "freiberufler", "werkvertrag", "contractor"]) {
+            let _ = flags.insert("freelance")
+        }
+        if has_any_word_lower(tl, ["hardware test", "emc/emv", "emc", "emv", "mes deployment", "odoo"]) {
+            let _ = flags.insert("hardware-lab")
+        }
+    }
+
+    RoleSignals {
+        ownership: own.items_view().to_vec(),
+        ai_depth: ai.items_view().to_vec(),
+        coding_depth: code.items_view().to_vec(),
+        red_flags: flags.items_view().to_vec(),
+        work_mode,
+    }
+}
+
+priv fn vec_has(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+pub fn evaluate_company_value(
+    company: CompanyEntry,
+    reviews: Option<CompanyReviews>,
+    company_intel: Map<str, CompanyIntelEntry>,
+    user_overlay: Option<CompanyIntelEntry>,
+) -> CompanyValue {
+    let key = if !company.normalized_key.is_empty() { company.normalized_key.clone() } else { normalize_company_name(company.name) }
+    let curated = find_intel(company_intel, key)
+    let signals = aggregate_signals(company.open_roles)
+
+    let confidence = "uncurated"
+    let source_opt: Option<CompanyIntelEntry> = match (curated, user_overlay) {
+        (.Some(c), .Some(u)) => { confidence = "personal"; .Some(merge_intel_entry(move c, u.clone())) }
+        (.None, .Some(u)) => { confidence = "personal"; .Some(u.clone()) }
+        (.Some(c), .None) => {
+            confidence = match c.confidence {
+                .Some(cf) if !cf.is_empty() => cf.clone(),
+                _ => if c.archetype.is_some() { "curated" } else { "uncurated" },
+            }
+            .Some(c)
+        }
+        (.None, .None) => .None,
+    }
+
+    let role_tracks = resolve_company_tracks(company.open_roles)
+    let max_adv: f64 = 0.0
+    for i in 0..company.open_roles.len() {
+        let r = company.open_roles[i]
+        if r.advertised_salary_max is .Some(v) && v > max_adv { max_adv = v }
+        if r.advertised_salary_min is .Some(v) && v > max_adv { max_adv = v }
+    }
+
+    let archetype = if source_opt is .Some(se) {
+        match se.archetype { .Some(a) => a.clone(), .None => "unknown" }
+    } else {
+        "unknown"
+    }
+    let inferred = false
+    if archetype == "unknown" || archetype.is_empty() {
+        let nl = lower_utf8(company.name)
+        if has_any_word_lower(nl, ["recruiting", "recruitment", "personalberatung", "staffing", "headhunt", "zeitarbeit", "überlassung", "jobplattform", "talent search"]) {
+            archetype = "recruiter"
+        } else if vec_has(signals.red_flags, "client-agency")
+            || has_any_word_lower(nl, ["consulting", "consultants", "consultant", "advisory"])
+        {
+            archetype = "consultancy"
+        } else if vec_has(signals.red_flags, "hardware-lab") {
+            archetype = "industrial-hw"
+        } else if signals.ai_depth.len() >= 2 || (signals.ownership.len() >= 1 && signals.coding_depth.len() >= 2) {
+            archetype = "product-tech"
+            inferred = true
+        } else {
+            archetype = "unknown"
+        }
+    }
+
+    let arch = archetype_meta(archetype)
+    let (def_eng, def_brand, def_mob, def_comp): (f64, f64, f64, f64) = if archetype == "recruiter" {
+        (1.0, 1.0, 1.0, 2.0)
+    } else if archetype == "qa-agency" {
+        (2.5, 2.0, 1.5, 2.5)
+    } else if archetype == "consultancy" {
+        (3.0, 2.5, 2.5, 3.0)
+    } else if archetype == "industrial-hw" {
+        (2.5, 2.5, 2.0, 3.0)
+    } else {
+        (3.3, 3.0, 3.3, 3.2)
+    }
+
+    let has_explicit = if source_opt is .Some(se) {
+        se.engineering_bar.is_some() || se.brand_signal.is_some() || se.mobility_into_swe_ai.is_some() || se.comp_tier.is_some()
+    } else {
+        false
+    }
+
+    if !has_explicit && archetype != "recruiter" && archetype != "qa-agency" && archetype != "industrial-hw" {
+        let has_non_sdet = false
+        for i in 0..role_tracks.all.len() {
+            if role_tracks.all[i] != "sdet" { has_non_sdet = true }
+        }
+        if role_tracks.all.len() >= 2 && has_non_sdet {
+            def_mob += 0.6
+            def_eng += 0.3
+            inferred = true
+        }
+        if signals.ai_depth.len() >= 2 {
+            def_eng += 0.5
+            def_mob += 0.5
+            inferred = true
+        }
+        if signals.ownership.len() >= 1 && signals.coding_depth.len() >= 1 {
+            def_eng += 0.3
+            inferred = true
+        }
+        if max_adv >= 78_000.0 || (max_adv >= 78.0 && max_adv <= 250.0) {
+            def_comp = std.f64.max(def_comp, 4.3)
+            inferred = true
+        }
+        if inferred && confidence == "uncurated" {
+            confidence = "inferred"
+        }
+    }
+
+    let eng = std.f64.clamp(if source_opt is .Some(se) { se.engineering_bar ?? def_eng } else { def_eng }, 1.0, 5.0)
+    let brand = std.f64.clamp(if source_opt is .Some(se) { se.brand_signal ?? def_brand } else { def_brand }, 1.0, 5.0)
+    let mob = std.f64.clamp(if source_opt is .Some(se) { se.mobility_into_swe_ai ?? def_mob } else { def_mob }, 1.0, 5.0)
+    let comp = std.f64.clamp(if source_opt is .Some(se) { se.comp_tier ?? def_comp } else { def_comp }, 1.0, 5.0)
+    let relationship = if source_opt is .Some(se) {
+        match se.relationship { .Some(r) => r.clone(), .None => "none" }
+    } else { "none" }
+    let tax_exempt = if source_opt is .Some(se) { se.tax_exempt ?? false } else { false }
+
+    let dim_score = (eng * 0.32 + brand * 0.30 + mob * 0.24 + comp * 0.14) * 20.0
+    let raw_score = dim_score * (0.45 + 0.55 * arch.multiplier)
+
+    let rev_score: Option<f64> = if reviews is .Some(rv) && rv.composite.is_some() {
+        rv.composite
+    } else {
+        company.kununu_rating
+    }
+    if rev_score is .Some(rs) {
+        raw_score += std.f64.clamp((rs - 3.6) * 4.0, -8.0, 6.0)
+    }
+
+    let is_neg = archetype == "recruiter" || archetype == "qa-agency" || archetype == "industrial-hw"
+    let score = std.f64.round(std.f64.clamp(raw_score, 5.0, 100.0)).to_i64()
+    if !is_neg {
+        if confidence == "uncurated" {
+            score = std.f64.round(std.f64.clamp(raw_score * 0.45 + 58.0 * 0.55, 25.0, 67.0)).to_i64()
+        } else if confidence == "auto-low" || confidence == "inferred" {
+            score = std.f64.round(std.f64.clamp(raw_score * 0.72 + 58.0 * 0.28, 25.0, 76.0)).to_i64()
+        }
+    }
+
+    let can_s = confidence == "personal" || confidence == "curated" || confidence == "auto-high"
+    let can_a = can_s || confidence == "auto-medium" || confidence == "inferred"
+    let tier = if is_neg || score < 36 { "Avoid" }
+        else if score >= 82 && can_s { "S" }
+        else if score >= 68 && can_a { "A" }
+        else if score >= 52 { "B" }
+        else { "C" }
+
+    let sources: Vec<str> = if source_opt is .Some(se) && !se.sources.is_empty() {
+        se.sources.clone()
+    } else if inferred {
+        ["jd-signals"]
+    } else {
+        []
+    }
+
+    let raw_site = if source_opt is .Some(se) && se.website is .Some(w) {
+        w.clone()
+    } else {
+        let found = ""
+        for i in 0..company.open_roles.len() {
+            if company.open_roles[i].company_website is .Some(w) && !w.is_empty() {
+                found = w.clone()
+                break
+            }
+        }
+        found
+    }
+    let website = sanitize_https_origin(raw_site)
+    let sitelinks: Option<i64> = if source_opt is .Some(se) { se.sitelinks } else { .None }
+
+    let summary = if source_opt is .Some(se) && se.summary is .Some(sm) && !sm.is_empty() {
+        sm.clone()
+    } else if archetype == "recruiter" {
+        "Detected staffing/recruiting agency — actual end employer undisclosed"
+    } else if archetype == "consultancy" {
+        "Detected consulting/client-project model — verify product ownership"
+    } else if archetype == "industrial-hw" {
+        "Hardware/lab-oriented listing — verify software engineering scope"
+    } else if confidence == "inferred" {
+        "Live-inferred from job description & salary signals — auto-enrichment pending"
+    } else {
+        "Uncurated Vienna organization — click Edit Intel to classify after a quick check"
+    }
+
+    CompanyValue {
+        score,
+        tier,
+        archetype,
+        archetype_label: arch.label,
+        confidence,
+        sources,
+        website,
+        sitelinks,
+        relationship,
+        tax_exempt,
+        summary,
+        dimensions: CompanyDimensions {
+            engineering_bar: eng,
+            brand_signal: brand,
+            mobility_into_swe_ai: mob,
+            comp_tier: comp,
+        },
+    }
+}
+
+priv fn score_cluster(searchable: str, terms: [str], weight: f64, mut matched: Vec<str>) -> f64 {
+    let hits: i64 = 0
+    for i in 0..terms.len() {
+        if searchable.contains(terms[i]) {
+            hits += 1
+            matched.push(terms[i].clone())
+        }
+    }
+    if hits == 0 { return 0.0 }
+    let mult = std.f64.min(2.0, 1.0 + (hits - 1).to_f64() * 0.45)
+    weight * mult
+}
+
+pub fn evaluate_career_move(
+    company: CompanyEntry,
+    salary: Option<CompanySalary>,
+    reviews: Option<CompanyReviews>,
+    profile: Profile,
+    commute: Option<CommuteInfo>,
+    company_intel: Map<str, CompanyIntelEntry>,
+    user_overlay: Option<CompanyIntelEntry>,
+    now_ms: i64,
+) -> CareerMove {
+    let weights = normalize_eval_weights(profile.eval_weights)
+    let cval = evaluate_company_value(company, reviews, company_intel, user_overlay)
+    let tracks = resolve_company_tracks(company.open_roles)
+    let primary_track = if !company.primary_track.is_empty() { company.primary_track.clone() } else { tracks.primary.clone() }
+    let signals = aggregate_signals(company.open_roles)
+
+    let titles_vec: Vec<str> = []
+    for i in 0..company.open_roles.len() { titles_vec.push(company.open_roles[i].title.clone()) }
+    let title_text = std.text.join(titles_vec, " ")
+    let title_lower = lower_utf8(title_text)
+
+    let stack_lower: Vec<str> = []
+    for i in 0..company.tech_stack.len() { stack_lower.push(lower_utf8(company.tech_stack[i])) }
+
+    // 1. Company Strategic Value
+    let company_pct = cval.score
+    let company_detail = "${cval.archetype_label} · Tier ${cval.tier} (${cval.confidence})"
+
+    // 2. Trajectory & Transition Leverage
+    let traj: i64 = if primary_track == "ai-eng" { 86 }
+        else if primary_track == "swe-platform" { 82 }
+        else if primary_track == "swe-python" { 80 }
+        else { 62 }
+    if primary_track == "sdet" && cval.dimensions.mobility_into_swe_ai >= 4.5 {
+        traj += 16
+    } else if primary_track == "sdet" && cval.dimensions.mobility_into_swe_ai >= 4.0 {
+        traj += 10
+    }
+    if signals.ai_depth.len() >= 2 { traj += 12 } else if signals.ai_depth.len() == 1 { traj += 6 }
+    if signals.ownership.len() >= 2 { traj += 8 } else if signals.ownership.len() == 1 { traj += 4 }
+    if has_any_word_lower(title_lower, ["senior", "lead", "staff", "principal", "architect"]) { traj += 4 }
+    if primary_track == "sdet" && has_any_word_lower(title_lower, ["manual tester", "manuelle tester", "manueller tester", "documentation writer", "junior", "praktikum", "intern", "trainee"]) {
+        traj -= 24
+    }
+    if vec_has(signals.red_flags, "manual-only") { traj -= 30 }
+    if traj < 10 { traj = 10 } else if traj > 100 { traj = 100 }
+
+    let traj_detail = if primary_track == "ai-eng" {
+        if !signals.ai_depth.is_empty() {
+            "AI/LLM transition track · deep AI signals (${std.text.join(signals.ai_depth, ", ")})"
+        } else {
+            "AI/LLM transition track"
+        }
+    } else if primary_track == "swe-platform" {
+        "Platform / DevEx / SRE transition track"
+    } else if primary_track == "swe-python" {
+        "Python / Tooling / Backend SWE transition track"
+    } else if cval.dimensions.mobility_into_swe_ai >= 4.0 {
+        "SDET entry with strong internal SWE/AI mobility"
+    } else {
+        "Lateral SDET scope"
+    }
+
+    // 3. CV Skill & Domain Synergy
+    let searchable = "${title_lower} ${std.text.join(stack_lower, " ")} ${std.text.join(signals.coding_depth, " ")} ${std.text.join(signals.ai_depth, " ")}"
+    let matched_terms: Vec<str> = []
+    let mw: f64 = 0.0
+    mw += score_cluster(searchable, ["python", "java", "c++", "groovy"], 3.0, mut matched_terms)
+    mw += score_cluster(searchable, ["rag", "ragas", "mcp", "deepeval", "llm", "ai agents", "langchain", "langgraph", "pytorch"], 3.5, mut matched_terms)
+    mw += score_cluster(searchable, ["kubernetes", "helm", "docker", "ci/cd", "jenkins", "github actions", "grafana", "k6", "jmeter", "prometheus", "opentelemetry"], 3.0, mut matched_terms)
+    mw += score_cluster(searchable, ["django", "fastapi", "postgresql", "rest apis", "microservices", "playwright", "pytest", "junit", "selenium", "cucumber", "bdd"], 2.5, mut matched_terms)
+    mw += score_cluster(searchable, ["en 50128", "iso 26262", "istqb", "v&v", "embedded testing"], 2.5, mut matched_terms)
+
+    let dom_hay = lower_utf8("${company.name} ${cval.summary} ${title_text}")
+    let domain_synergy = cval.archetype == "critical-infra"
+        || has_any_word_lower(dom_hay, ["payment", "fintech", "rail", "grid", "energy", "traceability", "compliance", "en 50128", "iso 26262", "v&v"])
+    if domain_synergy { mw += 2.5 }
+
+    let cv_pct = std.f64.round(std.f64.clamp(32.0 + mw * 6.5, 25.0, 100.0)).to_i64()
+    let unique_terms: Vec<str> = []
+    let term_set: Set<str> = Set.new()
+    for i in 0..matched_terms.len() {
+        if term_set.insert(matched_terms[i].clone()) {
+            unique_terms.push(matched_terms[i].clone())
+        }
+    }
+    let cv_detail = if !unique_terms.is_empty() {
+        let top4 = if unique_terms.len() > 4 { unique_terms.slice(0, 4) } else { unique_terms.clone() }
+        let suffix = if domain_synergy { " + domain synergy" } else { "" }
+        "Matches ${std.text.join(top4, ", ")}${suffix}"
+    } else if domain_synergy {
+        "Strong regulated / domain overlap with your CV"
+    } else {
+        "Limited stack metadata listed"
+    }
+
+    // 4. Compensation & Financial Upside
+    let floor = if profile.salary_floor > 0 { profile.salary_floor } else { 60 }
+    let target = if profile.salary_target > 0 { profile.salary_target } else { 75 }
+    let stretch = if profile.salary_stretch > 0 { profile.salary_stretch } else { 90 }
+    let sal_target: Option<i64> = if salary is .Some(s) {
+        if s.best_range is .Some(br) { .Some(br.target) } else { s.best }
+    } else { .None }
+    let sal_max: Option<i64> = if salary is .Some(s) {
+        if s.best_range is .Some(br) { .Some(br.max) } else { s.best }
+    } else { .None }
+
+    let comp_pct: i64 = 55
+    let comp_detail = "No salary range available"
+    if cval.tax_exempt {
+        comp_pct = 98
+        comp_detail = "UN tax-exempt P-grade package (high net equivalent)"
+    } else if sal_target is .Some(st) {
+        if st >= stretch {
+            comp_pct = 100
+            comp_detail = "€${st}k target meets stretch goal (€${stretch}k+)"
+        } else if st >= target {
+            let denom = if stretch > target { (stretch - target).to_f64() } else { 1.0 }
+            comp_pct = std.f64.round(82.0 + ((st - target).to_f64() / denom) * 16.0).to_i64()
+            comp_detail = "€${st}k target meets your €${target}k goal"
+        } else if st >= floor {
+            let denom = if target > floor { (target - floor).to_f64() } else { 1.0 }
+            comp_pct = std.f64.round(58.0 + ((st - floor).to_f64() / denom) * 22.0).to_i64()
+            comp_detail = "€${st}k target is above €${floor}k floor"
+        } else if (sal_max ?? st) >= floor {
+            comp_pct = 42
+            comp_detail = "Upper band reaches €${floor}k floor"
+        } else {
+            comp_pct = 22
+            comp_detail = "€${st}k target sits below €${floor}k floor"
+        }
+    }
+
+    // 5. Commute & Work Mode
+    let max_km = if profile.max_commute_km > 0 { profile.max_commute_km } else { 15 }
+    let commute_pct: i64 = 60
+    let commute_detail = "Office coordinates not resolved"
+    let is_rem = company.remote_only || signals.work_mode == "remote" || (if commute is .Some(cm) { cm.tier == "remote" } else { false })
+    if is_rem {
+        commute_pct = 100
+        commute_detail = "Remote-friendly position"
+    } else if commute is .Some(cm) && cm.distance_km is .Some(km) {
+        if km <= 3.0 {
+            commute_pct = 96
+            commute_detail = "${format_f64_1(km)} km from home (walk / bike)"
+        } else if km <= 6.0 {
+            commute_pct = 82
+            commute_detail = "${format_f64_1(km)} km from home (quick transit)"
+        } else if km <= max_km.to_f64() {
+            let denom = if max_km > 6 { (max_km - 6).to_f64() } else { 1.0 }
+            commute_pct = std.f64.round(50.0 + (1.0 - (km - 6.0) / denom) * 30.0).to_i64()
+            commute_detail = "${format_f64_1(km)} km (within ${max_km} km max)"
+        } else {
+            commute_pct = 25
+            commute_detail = "${format_f64_1(km)} km (beyond ${max_km} km max)"
+        }
+    }
+
+    // 6. Role Hygiene & Freshness
+    let freshest: Option<i64> = .None
+    let all_alive = !company.open_roles.is_empty()
+    for i in 0..company.open_roles.len() {
+        let r = company.open_roles[i]
+        if r.verification_status != "alive" { all_alive = false }
+        if age_in_days(listing_date(r).timestamp, now_ms) is .Some(d) {
+            freshest = match freshest {
+                .Some(prev) => .Some(if d < prev { d } else { prev }),
+                .None => .Some(d),
+            }
+        }
+    }
+    let has_adv = if salary is .Some(s) && s.best_range is .Some(br) {
+        br.evidence == "advertised-range" || br.evidence == "advertised-minimum"
+    } else { false }
+    let hygiene_pct: i64 = if all_alive { 50 } else { 30 }
+    if freshest is .Some(d) {
+        if d <= 7 { hygiene_pct += 35 }
+        else if d <= 14 { hygiene_pct += 22 }
+        else if d <= 30 { hygiene_pct += 10 }
+    }
+    if has_adv { hygiene_pct += 15 }
+    if hygiene_pct < 15 { hygiene_pct = 15 } else if hygiene_pct > 100 { hygiene_pct = 100 }
+    let hbits: Vec<str> = [if all_alive { "verified live" } else { "unverified" }]
+    if freshest is .Some(d) {
+        hbits.push(if d <= 1 { "new today" } else { "${d}d old" })
+    }
+    if has_adv { hbits.push("salary stated") }
+    let hygiene_detail = std.text.join(hbits, " · ")
+
+    let p0 = MovePillar { key: "companyValue", label: "Company value & brand", pct: company_pct, max: weights.company_value, earned: std.f64.round((company_pct.to_f64() / 100.0) * weights.company_value.to_f64()).to_i64(), detail: company_detail }
+    let p1 = MovePillar { key: "trajectory", label: "AI / SWE trajectory", pct: traj, max: weights.trajectory, earned: std.f64.round((traj.to_f64() / 100.0) * weights.trajectory.to_f64()).to_i64(), detail: traj_detail }
+    let p2 = MovePillar { key: "cvSynergy", label: "CV skill & domain synergy", pct: cv_pct, max: weights.cv_synergy, earned: std.f64.round((cv_pct.to_f64() / 100.0) * weights.cv_synergy.to_f64()).to_i64(), detail: cv_detail }
+    let p3 = MovePillar { key: "compensation", label: "Compensation upside", pct: comp_pct, max: weights.compensation, earned: std.f64.round((comp_pct.to_f64() / 100.0) * weights.compensation.to_f64()).to_i64(), detail: comp_detail }
+    let p4 = MovePillar { key: "commute", label: "Commute & work setup", pct: commute_pct, max: weights.commute, earned: std.f64.round((commute_pct.to_f64() / 100.0) * weights.commute.to_f64()).to_i64(), detail: commute_detail }
+    let p5 = MovePillar { key: "hygiene", label: "Role freshness & clarity", pct: hygiene_pct, max: weights.hygiene, earned: std.f64.round((hygiene_pct.to_f64() / 100.0) * weights.hygiene.to_f64()).to_i64(), detail: hygiene_detail }
+
+    let raw_total = p0.earned + p1.earned + p2.earned + p3.earned + p4.earned + p5.earned
+    if raw_total < 0 { raw_total = 0 } else if raw_total > 100 { raw_total = 100 }
+
+    let caps: Vec<str> = []
+    let score = raw_total
+    if cval.archetype == "recruiter" {
+        if score > 35 { score = 35 }
+        caps.push("Recruiting agency — capped at 35 (opaque end employer)")
+    }
+    if cval.archetype == "qa-agency" {
+        if score > 48 { score = 48 }
+        caps.push("QA consultancy / body-leasing — capped at 48 (lateral trap)")
+    }
+    if cval.archetype == "industrial-hw" || vec_has(signals.red_flags, "hardware-lab") || vec_has(signals.red_flags, "erp-legacy") {
+        if score > 30 { score = 30 }
+        caps.push("Hardware / EMC / ERP trap — capped at 30")
+    }
+    if vec_has(signals.red_flags, "freelance") {
+        if score > 30 { score = 30 }
+        caps.push("Freelance / contractor-only — capped at 30")
+    }
+    if vec_has(signals.red_flags, "client-agency") && cval.archetype != "recruiter" && cval.archetype != "qa-agency" {
+        if score > 52 { score = 52 }
+        caps.push("Client-site / Überlassung wording in JD — capped at 52")
+    }
+    let user_de = if profile.german_level.is_empty() { "fluent" } else { profile.german_level.clone() }
+    if company.lang_req == "de-fluent" && (user_de == "none" || user_de == "basic") {
+        if score > 55 { score = 55 }
+        caps.push("Fluent German required vs. current profile setting")
+    }
+
+    let grade = if score >= 82 { "A" } else if score >= 68 { "B" } else if score >= 52 { "C" } else { "D" }
+
+    let verdict = if cval.relationship == "current" { "Current employer" }
+        else if cval.relationship == "alumni" { "Alumni employer" }
+        else if cval.archetype == "recruiter" { "Recruiter · opaque end client" }
+        else if cval.archetype == "qa-agency" { "QA agency · lateral consulting trap" }
+        else if vec_has(signals.red_flags, "freelance") { "Freelance contract · not permanent" }
+        else if cval.archetype == "industrial-hw" || vec_has(signals.red_flags, "hardware-lab") { "Hardware / lab trap · low SWE leverage" }
+        else if cval.tier == "S" && primary_track != "sdet" {
+            let tlbl = if primary_track == "ai-eng" { "AI" } else if primary_track == "swe-platform" { "Platform" } else { "SWE" }
+            "Top-tier ${tlbl} move · elite brand"
+        }
+        else if cval.tier == "S" {
+            if cval.tax_exempt { "Elite UN brand · tax-exempt comp" } else { "Top brand · strong internal SWE/AI path" }
+        }
+        else if cval.tier == "A" && primary_track != "sdet" {
+            if cval.archetype == "critical-infra" { "High-value infra pivot · EN 50128 synergy" }
+            else {
+                let tlbl = if primary_track == "ai-eng" { "AI" } else if primary_track == "swe-platform" { "Platform" } else { "Python" }
+                "High-leverage ${tlbl} move"
+            }
+        }
+        else if cval.tier == "A" { "Strong org · solid engineering step" }
+        else if cval.archetype == "bank-insurance" && primary_track != "sdet" {
+            let tlbl = if primary_track == "ai-eng" { "AI" } else { "SWE" }
+            "Target ${tlbl} title · traditional enterprise"
+        }
+        else if cval.archetype == "consultancy" { "Consultancy · verify product ownership" }
+        else if cval.confidence == "uncurated" && (primary_track == "ai-eng" || !signals.ai_depth.is_empty()) { "Uncurated org · promising AI/SWE scope" }
+        else if cval.confidence == "uncurated" { "Uncurated org · verify engineering bar" }
+        else if score < 55 { "Low leverage · likely lateral" }
+        else { "Solid Vienna opportunity" }
+
+    let sort_priority = if cval.relationship == "current" || cval.relationship == "alumni" {
+        score - 40
+    } else if cval.tier == "Avoid" {
+        score - 30
+    } else {
+        score
+    }
+
+    // Add custom profile skill matches into matched_skills
+    for i in 0..profile.target_skills.len() {
+        let cs = lower_utf8(profile.target_skills[i])
+        if vec_has(stack_lower, cs) && term_set.insert(cs.clone()) {
+            unique_terms.push(move cs)
+        }
+    }
+
+    CareerMove {
+        score,
+        raw_total,
+        sort_priority,
+        grade,
+        verdict,
+        company_value: move cval,
+        caps_applied: move caps,
+        matched_skills: move unique_terms,
+        transition_bridge: build_transition_bridge(company, primary_track),
+        breakdown: [p0, p1, p2, p3, p4, p5],
+    }
+}

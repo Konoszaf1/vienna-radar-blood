@@ -1,0 +1,86 @@
+/// Offline tests for vienna_pipeline using Blood's http.Client.Stub and std.sys.MemFs.
+namespace vienna_pipeline
+
+test "Greenhouse ATS scraper filters Vienna engineering roles offline via http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        let gh_json = r#"{"jobs":[
+            {"id":101,"title":"Senior SDET Playwright","absolute_url":"https://boards.greenhouse.io/bitpanda/jobs/101","first_published":"2026-12-28T10:00:00Z","content":"Python, Playwright, Kubernetes. Gross annual salary EUR 78.000. Working language is English.","location":{"name":"Vienna, Austria"}},
+            {"id":102,"title":"Senior SDET","absolute_url":"https://boards.greenhouse.io/bitpanda/jobs/102","first_published":"2026-12-28T10:00:00Z","content":"","location":{"name":"Berlin, Germany"}},
+            {"id":103,"title":"Account Executive Sales","absolute_url":"https://boards.greenhouse.io/bitpanda/jobs/103","first_published":"2026-12-28T10:00:00Z","content":"","location":{"name":"Vienna, Austria"}}
+        ]}"#
+        http.ClientStubCtrl.on_get("/v1/boards/bitpanda/jobs", 200u16, gh_json)
+        let boards = [AtsBoardConfig { company: "Bitpanda", provider: "greenhouse", slug: "bitpanda", city: "Wien" }]
+        let res = scrape_ats_boards(boards, "2026-12-29T12:00:00Z")
+        assert res.ok_boards == 1
+        assert res.jobs.len() == 1
+        assert res.jobs[0].track == "sdet"
+        assert res.jobs[0].lang_req == "en"
+        assert res.jobs[0].advertised_salary_min == .Some(78000.0)
+    }
+}
+
+test "LinkedIn guest HTML parser extracts Vienna engineering cards" {
+    let html = r#"<li class="base-card"><a href="https://www.linkedin.com/jobs/view/senior-ai-engineer-4502884709?trk=foo"><h3 class="base-search-card__title">Senior AI Engineer</h3></a><h4 class="base-search-card__subtitle">Dynatrace</h4><time datetime="2026-12-27">2 days ago</time></li>"#
+    let jobs = parse_linkedin_guest_html(html, "2026-12-29T12:00:00Z")
+    assert jobs.len() == 1
+    assert jobs[0].id == "job-linkedin-4502884709"
+    assert jobs[0].track == "ai-eng"
+    assert jobs[0].company == "Dynatrace"
+    assert jobs[0].published_at == .Some("2026-12-27T00:00:00Z")
+}
+
+test "liveness verifier prunes 404 after 2 checks and never prunes 429" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/alive", 200u16, "<html>Open position</html>")
+        http.ClientStubCtrl.on_get("/dead", 404u16, "Not found")
+        http.ClientStubCtrl.on_get("/rate-limited", 429u16, "Too many requests")
+
+        let jobs = [
+            vienna_core.Job { id: "j1", url: "https://example.com/alive", title: "SDET", company: "A", consecutive_dead_checks: 1, ..vienna_core.Job {} },
+            vienna_core.Job { id: "j2", url: "https://example.com/dead", title: "SDET", company: "B", consecutive_dead_checks: 1, ..vienna_core.Job {} },
+            vienna_core.Job { id: "j3", url: "https://example.com/rate-limited", title: "SDET", company: "C", consecutive_dead_checks: 1, ..vienna_core.Job {} },
+        ]
+        let res = verify_jobs_live(jobs, "2026-12-29T12:00:00Z")
+        assert res.alive.len() == 2
+        assert res.pruned.len() == 1
+        assert res.pruned[0].id == "j2"
+        assert res.alive[0].consecutive_dead_checks == 0
+        assert res.alive[1].verification_status == "error"
+    }
+}
+
+test "reconciliation preserves firstSeenAt and updates history on MemFs" {
+    let existing = [
+        vienna_core.Job {
+            id: "job-1",
+            url: "https://example.com/1",
+            title: "Senior SDET",
+            company: "Bitpanda GmbH",
+            track: "sdet",
+            first_seen_at: .Some("2026-12-20T00:00:00Z"),
+            ..vienna_core.Job {}
+        },
+    ]
+    let incoming = [
+        vienna_core.Job {
+            id: "job-new",
+            url: "https://example.com/1",
+            title: "Senior SDET",
+            company: "Bitpanda GmbH",
+            track: "sdet",
+            published_at: .Some("2026-12-19T00:00:00Z"),
+            ..vienna_core.Job {}
+        },
+    ]
+    let rec = reconcile_jobs(existing, incoming, "2026-12-29T12:00:00Z")
+    assert rec.len() == 1
+    assert rec[0].id == "job-1"
+    assert rec[0].first_seen_at == .Some("2026-12-20T00:00:00Z")
+    assert rec[0].published_at == .Some("2026-12-19T00:00:00Z")
+
+    let hist0 = vienna_core.JobHistory {}
+    let hist = update_history_snapshots(move hist0, rec, "2026-12-29")
+    assert hist.snapshots.len() == 1
+    assert hist.snapshots[0].active_jobs == 1
+    assert hist.snapshots[0].active_companies == 1
+}

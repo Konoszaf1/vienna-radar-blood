@@ -1,0 +1,167 @@
+/// Company name normalization, job-company derivation, remote detection,
+/// and canonical tech-stack normalization.
+namespace vienna_core
+
+priv fn is_corp_suffix(tok: str) -> bool {
+    tok == "gmbh" || tok == "mbh" || tok == "gesmbh" || tok == "ag" || tok == "kg"
+        || tok == "konzern" || tok == "austria" || tok == "österreich"
+        || tok == "gruppe" || tok == "group" || tok == "holding"
+        || tok == "se" || tok == "eu" || tok == "gesellschaft"
+        || tok == "international" || tok == "ltd" || tok == "inc" || tok == "corp"
+}
+
+priv fn replace_punct_with_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' || b == '-' || b == '.' || b == ',' || b == '/' || b == '(' || b == ')' || b == '[' || b == ']' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == 0xE2u8 && i + 2 < n && s.byte(i + 1) == 0x80u8 && (s.byte(i + 2) == 0x93u8 || s.byte(i + 2) == 0x94u8) {
+            // En-dash (–) or Em-dash (—)
+            out.push_byte(' ')
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Normalize a company name for grouping/dedup.
+/// Strips "part of ...", punctuation, and Austrian/German/international corporate suffixes.
+pub fn normalize_company_name(name: str) -> str {
+    let s = lower_utf8(name)
+    // Strip "part of ..." tail on word boundary
+    let cut = s.len()
+    let pos: u64 = 0
+    while pos + 7 <= s.len() {
+        let at = s.find_from("part of", pos) ?? s.len()
+        if at >= s.len() { break }
+        let left_ok = at == 0 || !is_word_byte(s.byte(at - 1))
+        let right_ok = at + 7 == s.len() || !is_word_byte(s.byte(at + 7))
+        if left_ok && right_ok {
+            cut = at
+            break
+        }
+        pos = at + 1
+    }
+    let clean = collapse_spaces(replace_punct_with_space(s[0..cut]))
+    if clean.is_empty() { return "" }
+    let toks = clean.split(" ")
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.is_empty() { i += 1; continue }
+        // Multi-token suffixes: "gmbh co kg", "ges m b h", "m b h", "e u"
+        if t == "gmbh" && i + 2 < toks.len() && toks[i + 1] == "co" && toks[i + 2] == "kg" {
+            i += 3
+            continue
+        }
+        if t == "ges" && i + 3 < toks.len() && toks[i + 1] == "m" && toks[i + 2] == "b" && toks[i + 3] == "h" {
+            i += 4
+            continue
+        }
+        if t == "m" && i + 2 < toks.len() && toks[i + 1] == "b" && toks[i + 2] == "h" {
+            i += 3
+            continue
+        }
+        if t == "e" && i + 1 < toks.len() && toks[i + 1] == "u" {
+            i += 2
+            continue
+        }
+        if is_corp_suffix(t) {
+            i += 1
+            continue
+        }
+        kept.push(t.clone())
+        i += 1
+    }
+    std.text.join(kept, " ")
+}
+
+pub fn derive_job_company(job: Job) -> str {
+    let company = job.company.trim()
+    if company.is_empty() { return "" }
+    if lower_utf8(company) == "devjobs" {
+        let title = job.title.trim()
+        let at = title.find(" @ ") ?? title.len()
+        if at + 3 < title.len() {
+            let tail = title[(at + 3)..title.len()].trim()
+            if !tail.is_empty() { return tail }
+        }
+    }
+    company
+}
+
+pub fn is_remote_role(job: Job) -> bool {
+    let parts: Vec<str> = []
+    if !job.title.is_empty() { parts.push(job.title.clone()) }
+    if job.address is .Some(a) { parts.push(a.clone()) }
+    if job.city is .Some(c) { parts.push(c.clone()) }
+    if job.location is .Some(l) { parts.push(l.clone()) }
+    let text = lower_utf8(std.text.join(parts, " "))
+    has_any_word_lower(text, [
+        "remote",
+        "remote work",
+        "work from home",
+        "home office",
+        "fully remote",
+        "100% remote",
+    ]) || job.remote_mode == "remote"
+}
+
+priv fn canonical_tech_label(raw_key: str) -> Option<str> {
+    if raw_key == "jira" { return .Some("Jira") }
+    if raw_key == "github actions" || raw_key == "github action" { return .Some("GitHub Actions") }
+    if raw_key == "gitlab ci" { return .Some("GitLab CI") }
+    if raw_key == "ci/cd" { return .Some("CI/CD") }
+    if raw_key == "javascript" { return .Some("JavaScript") }
+    if raw_key == "typescript" { return .Some("TypeScript") }
+    if raw_key == "cypress" { return .Some("Cypress") }
+    if raw_key == "playwright" { return .Some("Playwright") }
+    if raw_key == "selenium" { return .Some("Selenium") }
+    if raw_key == "python" { return .Some("Python") }
+    if raw_key == "django" { return .Some("Django") }
+    if raw_key == "fastapi" { return .Some("FastAPI") }
+    if raw_key == "kubernetes" || raw_key == "k8s" { return .Some("Kubernetes") }
+    if raw_key == "helm" { return .Some("Helm") }
+    if raw_key == "docker" { return .Some("Docker") }
+    if raw_key == "postgresql" || raw_key == "postgres" { return .Some("PostgreSQL") }
+    if raw_key == "llm" { return .Some("LLM") }
+    if raw_key == "rag" { return .Some("RAG") }
+    if raw_key == "ragas" { return .Some("RAGAS") }
+    if raw_key == "mcp" { return .Some("MCP") }
+    if raw_key == "deepeval" { return .Some("DeepEval") }
+    if raw_key == "langchain" { return .Some("LangChain") }
+    if raw_key == "langgraph" { return .Some("LangGraph") }
+    if raw_key == "pytorch" { return .Some("PyTorch") }
+    if raw_key == "opentelemetry" { return .Some("OpenTelemetry") }
+    if raw_key == "prometheus" { return .Some("Prometheus") }
+    if raw_key == "grafana" { return .Some("Grafana") }
+    .None
+}
+
+pub fn canonicalize_tech_stack(values: [str]) -> Vec<str> {
+    let seen: Map<str, str> = Map.new()
+    for i in 0..values.len() {
+        let raw = values[i].trim()
+        if raw.is_empty() { continue }
+        let key = collapse_spaces(lower_utf8(raw))
+        let display = canonical_tech_label(key) ?? raw
+        seen.insert(lower_utf8(display), move display)
+    }
+    let out: Vec<str> = []
+    let keys = seen.keys_view()
+    for i in 0..keys.len() {
+        if seen.lookup(keys[i]) is .Some(v) {
+            out.push(move v)
+        }
+    }
+    out.sort_by { a, b => cmp_str_ci(a, b) }
+    out
+}

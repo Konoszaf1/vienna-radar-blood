@@ -1,0 +1,817 @@
+/// State initializer, mount loader, URL query sync, localStorage bridge, and reducer for vienna_ui.
+namespace vienna_ui
+
+@derive(Eq, Show, Default, std.Json)
+struct HostEventPayload {
+    pub kind: str = ""
+    pub search: str = ""
+    pub nowMs: i64 = 0
+    pub tzOffsetMin: i64 = 0
+    pub id: str = ""
+    pub lat: f64 = 0.0
+    pub lng: f64 = 0.0
+    pub storage: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct NominatimHit {
+    pub lat: str = ""
+    pub lon: str = ""
+    pub display_name: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct NominatimReverse {
+    pub display_name: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct BackupPayload {
+    pub version: i64 = 1
+    pub profile: vienna_core.Profile = vienna_core.Profile {}
+    pub pipeline: Map<str, vienna_core.PipelineEntry> = Map.new()
+    pub reviews: Map<str, vienna_core.UserReviewOverlay> = Map.new()
+    pub companyIntel: Map<str, vienna_core.CompanyIntelEntry> = Map.new()
+}
+
+fn decode_jobs_feed_into(mut s: State, body: str) {
+    if body.is_empty() { return }
+    let feed = std.json.decode<vienna_core.JobsFeed>(body) catch { _ => return }
+    if !feed.jobs.is_empty() {
+        s.jobs = move feed.jobs
+        s.last_updated = feed.last_updated
+        s.last_verified = feed.last_verified
+        s.last_fully_successful_at = feed.last_fully_successful_at
+        s.feed_partial = feed.partial
+        s.error = ""
+        s.map_state_rev += 1
+    }
+}
+
+fn decode_locations_into(body: str) -> Vec<LocationKV> {
+    if body.is_empty() { return [] }
+    let m = std.json.decode<Map<str, vienna_core.LocationEntry>>(body) catch { _ => return [] }
+    loc_map_to_vec(m)
+}
+
+fn decode_ratings_into(body: str) -> Vec<RatingKV> {
+    if body.is_empty() { return [] }
+    let m = std.json.decode<Map<str, vienna_core.CompanyRatingEntry>>(body) catch { _ => return [] }
+    rating_map_to_vec(m)
+}
+
+fn decode_intel_into(body: str) -> Vec<IntelKV> {
+    if body.is_empty() { return [] }
+    let m = std.json.decode<Map<str, vienna_core.CompanyIntelEntry>>(body) catch { _ => return [] }
+    intel_map_to_vec(m)
+}
+
+pub fn init(move p: Props) -> State {
+    let def_prof = vienna_core.default_profile()
+    let s = State {
+        base_path: if p.base_path.is_empty() { "" } else { p.base_path },
+        now_ms: p.build_ts_ms,
+        profile: def_prof.clone(),
+        draft_profile: move def_prof,
+        filters: vienna_core.FilterParams { sort_by: "match", ..vienna_core.FilterParams {} },
+        loading: p.initial_jobs_json.is_empty(),
+        ..State {}
+    }
+    if !p.initial_jobs_json.is_empty() {
+        decode_jobs_feed_into(mut s, p.initial_jobs_json)
+    }
+    if !p.initial_locations_json.is_empty() {
+        s.locations_auto = decode_locations_into(p.initial_locations_json)
+    }
+    if !p.initial_locations_manual_json.is_empty() {
+        s.locations_manual = decode_locations_into(p.initial_locations_manual_json)
+    }
+    if !p.initial_ratings_json.is_empty() {
+        s.ratings_auto = decode_ratings_into(p.initial_ratings_json)
+    }
+    if !p.initial_ratings_manual_json.is_empty() {
+        s.ratings_manual = decode_ratings_into(p.initial_ratings_manual_json)
+    }
+    if !p.initial_intel_auto_json.is_empty() {
+        s.intel_auto = decode_intel_into(p.initial_intel_auto_json)
+    }
+    if !p.initial_intel_manual_json.is_empty() {
+        s.intel_manual = decode_intel_into(p.initial_intel_manual_json)
+    }
+    if !p.initial_history_json.is_empty() {
+        let hist = std.json.decode<vienna_core.JobHistory>(p.initial_history_json) catch { _ => vienna_core.JobHistory {} }
+        s.history = move hist
+    }
+    s
+}
+
+fn data_url(base_path: str, file: str) -> str {
+    if base_path.is_empty() || base_path == "/" {
+        "/${file}"
+    } else if base_path.ends_with("/") {
+        "${base_path}${file}"
+    } else {
+        "${base_path}/${file}"
+    }
+}
+
+fn queue_all_fetches(s: State, mut c: web.Cmds<Msg>) {
+    c.fetch("jobs", data_url(s.base_path, "jobs.json"))
+    c.fetch("loc_auto", data_url(s.base_path, "company-locations.json"))
+    c.fetch("loc_manual", data_url(s.base_path, "company-locations-manual.json"))
+    c.fetch("rat_auto", data_url(s.base_path, "company-ratings.json"))
+    c.fetch("rat_manual", data_url(s.base_path, "company-ratings-manual.json"))
+    c.fetch("intel_auto", data_url(s.base_path, "company-intel-auto.json"))
+    c.fetch("intel_manual", data_url(s.base_path, "company-intel-manual.json"))
+    c.fetch("history", data_url(s.base_path, "job-history.json"))
+    c.fetch("archive", data_url(s.base_path, "job-archive.json"))
+}
+
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    if env.now_ms > 0 { s.now_ms = env.now_ms }
+    if !env.query.is_empty() { apply_query_string(mut s, env.query) }
+    queue_all_fetches(s, mut c)
+}
+
+// ── URL Query serialization & parsing ────────────────────────────────────────
+
+fn parse_i64_opt(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let v = std.num.parse_i64(t) catch { _ => return .None }
+    .Some(v)
+}
+
+fn parse_f64_opt(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let v = std.num.parse_f64(t) catch { _ => return .None }
+    .Some(v)
+}
+
+pub fn apply_query_string(mut s: State, search: str) {
+    let raw = if search.starts_with("?") { search[1u64..search.len()] } else { search }
+    if raw.is_empty() { return }
+    let form = web.Form.from_urlencoded(raw)
+    if form.get("view") is .Some(v) {
+        if v == "grid" || v == "map" || v == "analytics" { s.view = v }
+    }
+    if form.get("track") is .Some(t) {
+        if t == "all" || vienna_core.is_valid_track_id(t) {
+            s.filters.track = t
+        }
+    }
+    if form.get("q") is .Some(q) { s.filters.search = q }
+    if form.get("lang") is .Some(l) { s.filters.lang = l }
+    if form.get("sort") is .Some(so) { s.filters.sort_by = so }
+    if form.get("tier") is .Some(ti) { s.filters.tier = ti }
+    if form.get("recency") is .Some(r) { s.filters.recency = r }
+    if form.get("salMin") is .Some(mn) {
+        s.sal_min_text = mn.clone()
+        s.filters.salary_min = parse_i64_opt(mn)
+    }
+    if form.get("salMax") is .Some(mx) {
+        s.sal_max_text = mx.clone()
+        s.filters.salary_max = parse_i64_opt(mx)
+    }
+    if form.get("shortlist") is .Some(sl) {
+        if sl == "1" || sl == "true" { s.filters.pipeline = "shortlisted" }
+    }
+}
+
+pub fn build_query_url(s: State) -> str {
+    let parts: Vec<str> = []
+    if s.view != "grid" { parts.push("view=${vienna_core.percent_encode(s.view)}") }
+    if s.filters.track != "all" { parts.push("track=${vienna_core.percent_encode(s.filters.track)}") }
+    if !s.filters.search.is_empty() { parts.push("q=${vienna_core.percent_encode(s.filters.search)}") }
+    if s.filters.lang != "all" { parts.push("lang=${vienna_core.percent_encode(s.filters.lang)}") }
+    if s.filters.sort_by != "match" { parts.push("sort=${vienna_core.percent_encode(s.filters.sort_by)}") }
+    if s.filters.tier != "all" { parts.push("tier=${vienna_core.percent_encode(s.filters.tier)}") }
+    if s.filters.recency != "all" { parts.push("recency=${vienna_core.percent_encode(s.filters.recency)}") }
+    if !s.sal_min_text.trim().is_empty() { parts.push("salMin=${vienna_core.percent_encode(s.sal_min_text.trim())}") }
+    if !s.sal_max_text.trim().is_empty() { parts.push("salMax=${vienna_core.percent_encode(s.sal_max_text.trim())}") }
+    if s.filters.pipeline == "shortlisted" { parts.push("shortlist=1") }
+
+    let base = if s.base_path.is_empty() { "/" } else if s.base_path.ends_with("/") { s.base_path.clone() } else { "${s.base_path}/" }
+    if parts.is_empty() { base } else { "${base}?${std.text.join(parts, "&")}" }
+}
+
+fn sync_url(s: State, mut c: web.Cmds<Msg>) {
+    c.navigate(build_query_url(s), web.NavOptions { replace: true })
+}
+
+// ── Persistence bridge helpers ───────────────────────────────────────────────
+
+fn emit_persist_one(mut s: State, key: str, json_val: str) {
+    let ops: Map<str, str> = Map.new()
+    ops.insert(key.clone(), json_val.clone())
+    s.persist_json = std.json.encode(ops)
+    s.persist_rev += 1
+}
+
+fn emit_persist_all(mut s: State) {
+    let ops: Map<str, str> = Map.new()
+    ops.insert(vienna_core.PROFILE_STORAGE_KEY.clone(), std.json.encode(s.profile))
+    ops.insert(vienna_core.PIPELINE_STORAGE_KEY.clone(), std.json.encode(pipeline_vec_to_map(s.pipeline)))
+    ops.insert(vienna_core.REVIEWS_STORAGE_KEY.clone(), std.json.encode(review_vec_to_map(s.user_reviews)))
+    ops.insert(vienna_core.COMPANY_INTEL_STORAGE_KEY.clone(), std.json.encode(intel_vec_to_map(s.user_intel)))
+    s.persist_json = std.json.encode(ops)
+    s.persist_rev += 1
+}
+
+fn record_first_seen(mut s: State) {
+    if s.jobs.is_empty() || s.now_ms <= 0 { return }
+    let seen = first_seen_vec_to_map(s.first_seen)
+    let changed = false
+    let day = vienna_core.format_day_key(s.now_ms / vienna_core.DAY_MS)
+    let now_iso = "${day}T00:00:00Z"
+    for i in 0..s.jobs.len() {
+        let u = s.jobs[i].url
+        if u.is_empty() { continue }
+        if seen.lookup(u).is_none() {
+            seen.insert(u.clone(), now_iso.clone())
+            changed = true
+        }
+    }
+    if changed {
+        s.first_seen = first_seen_map_to_vec(seen)
+        emit_persist_one(mut s, vienna_core.FIRST_SEEN_STORAGE_KEY, std.json.encode(seen))
+    }
+}
+
+fn hydrate_storage(mut s: State, storage: Map<str, str>) {
+    if storage.lookup(vienna_core.PROFILE_STORAGE_KEY) is .Some(raw) {
+        let p = std.json.decode<vienna_core.Profile>(raw) catch { _ => s.profile.clone() }
+        s.profile = move p
+    }
+    if storage.lookup(vienna_core.PIPELINE_STORAGE_KEY) is .Some(raw) {
+        let m = std.json.decode<Map<str, vienna_core.PipelineEntry>>(raw) catch { _ => Map.new() }
+        s.pipeline = pipeline_map_to_vec(m)
+    }
+    if storage.lookup(vienna_core.REVIEWS_STORAGE_KEY) is .Some(raw) {
+        let m = std.json.decode<Map<str, vienna_core.UserReviewOverlay>>(raw) catch { _ => Map.new() }
+        s.user_reviews = review_map_to_vec(m)
+    }
+    if storage.lookup(vienna_core.COMPANY_INTEL_STORAGE_KEY) is .Some(raw) {
+        let m = std.json.decode<Map<str, vienna_core.CompanyIntelEntry>>(raw) catch { _ => Map.new() }
+        s.user_intel = intel_map_to_vec(m)
+    }
+    if storage.lookup(vienna_core.FIRST_SEEN_STORAGE_KEY) is .Some(raw) {
+        let m = std.json.decode<Map<str, str>>(raw) catch { _ => Map.new() }
+        s.first_seen = first_seen_map_to_vec(m)
+    }
+    s.map_state_rev += 1
+}
+
+fn norm_key_of_company_id(id: str) -> str {
+    if id.starts_with("co-") {
+        let rest = id[3u64..id.len()].clone()
+        rest.replace("-", " ")
+    } else {
+        id.clone()
+    }
+}
+
+fn populate_drawer_drafts(mut s: State, id: str) {
+    let nk = norm_key_of_company_id(id)
+    s.rev_saved = false
+    s.intel_editing = false
+    let rmap = review_vec_to_map(s.user_reviews)
+    if rmap.lookup(nk) is .Some(ur) {
+        s.rev_kununu = if ur.kununu is .Some(v) { vienna_core.format_f64_1(v) } else { "" }
+        s.rev_glassdoor = if ur.glassdoor is .Some(v) { vienna_core.format_f64_1(v) } else { "" }
+        s.rev_salary = if ur.reported_salary is .Some(v) { "${v.round().to_i64()}" } else { "" }
+        s.rev_notes = ur.notes.clone()
+    } else {
+        s.rev_kununu = ""
+        s.rev_glassdoor = ""
+        s.rev_salary = ""
+        s.rev_notes = ""
+    }
+    let merged = vienna_core.merge_company_intel_registries(
+        intel_vec_to_map(s.intel_auto),
+        intel_vec_to_map(s.intel_manual),
+    )
+    let user_m = intel_vec_to_map(s.user_intel)
+    let chosen: Option<vienna_core.CompanyIntelEntry> = match user_m.lookup(nk) {
+        .Some(u) => Option.Some(u),
+        .None => merged.lookup(nk),
+    }
+    if chosen is .Some(ie) {
+        s.intel_archetype = ie.archetype ?? "austrian_tech"
+        s.intel_comp = (ie.comp_tier ?? 3.0).round().to_i64()
+        s.intel_brand = (ie.brand_signal ?? 3.0).round().to_i64()
+        s.intel_mobility = (ie.mobility_into_swe_ai ?? 3.0).round().to_i64()
+        s.intel_eng = (ie.engineering_bar ?? 3.0).round().to_i64()
+        s.intel_summary = ie.summary ?? ""
+    } else {
+        s.intel_archetype = "austrian_tech"
+        s.intel_comp = 3
+        s.intel_brand = 3
+        s.intel_mobility = 3
+        s.intel_eng = 3
+        s.intel_summary = ""
+    }
+}
+
+fn parse_opt_rating(raw: str) -> Option<f64> {
+    let .Some(v) = parse_f64_opt(raw) else { return .None }
+    if v >= 1.0 && v <= 5.0 { .Some(v) } else { .None }
+}
+
+fn parse_opt_salary(raw: str) -> Option<f64> {
+    let .Some(v) = parse_f64_opt(raw) else { return .None }
+    if v >= 20.0 && v <= 250.0 { .Some(v) } else { .None }
+}
+
+fn parse_tier_i64(raw: str, fallback: i64) -> i64 {
+    let v = parse_i64_opt(raw) ?? fallback
+    if v < 1 { 1 } else if v > 5 { 5 } else { v }
+}
+
+fn open_settings_draft(mut s: State) {
+    s.settings_open = true
+    s.inspected_id = ""
+    s.draft_profile = s.profile.clone()
+    s.draft_skills = std.text.join(s.profile.target_skills, ", ")
+    s.geocode_busy = false
+    s.geocode_status = ""
+    s.geocode_error = ""
+    s.import_text = ""
+    s.import_status = ""
+    s.import_error = ""
+}
+
+fn emit_map_action(mut s: State, json: str) {
+    s.map_action_json = json.clone()
+    s.map_action_rev += 1
+}
+
+// ── Main Reducer ─────────────────────────────────────────────────────────────
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .NoOp => (),
+
+        .HostSync(raw) => {
+            let ev = std.json.decode<HostEventPayload>(raw) catch { _ => return }
+            if ev.kind == "boot" {
+                if ev.nowMs > 0 { s.now_ms = ev.nowMs }
+                s.tz_offset_min = ev.tzOffsetMin
+                hydrate_storage(mut s, ev.storage)
+                apply_query_string(mut s, ev.search)
+                record_first_seen(mut s)
+            } else if ev.kind == "query" {
+                apply_query_string(mut s, ev.search)
+            } else if ev.kind == "visible" {
+                if ev.nowMs > 0 { s.now_ms = ev.nowMs }
+                s.tz_offset_min = ev.tzOffsetMin
+            } else if ev.kind == "escape" {
+                if s.settings_open { s.settings_open = false }
+                else if !s.inspected_id.is_empty() { s.inspected_id = "" }
+            } else if ev.kind == "map_select" {
+                s.selected_map_id = ev.id
+            } else if ev.kind == "map_inspect" {
+                if !ev.id.is_empty() {
+                    s.settings_open = false
+                    s.inspected_id = ev.id.clone()
+                    s.inspected_tab = "salary"
+                    populate_drawer_drafts(mut s, ev.id)
+                }
+            } else if ev.kind == "map_home_dragged" {
+                s.profile.home.lat = ev.lat
+                s.profile.home.lng = ev.lng
+                s.profile.home.address = "Custom pin (${ev.lat}, ${ev.lng})"
+                emit_persist_one(mut s, vienna_core.PROFILE_STORAGE_KEY, std.json.encode(s.profile))
+                s.map_state_rev += 1
+                let rev_url = "https://nominatim.openstreetmap.org/reverse?format=json&lat=${ev.lat}&lon=${ev.lng}"
+                c.fetch("nom_reverse", rev_url)
+            }
+        }
+
+        .RefreshAll => {
+            s.refreshing = true
+            queue_all_fetches(s, mut c)
+        }
+
+        .FocusSearch => {
+            c.focus(c.child_id("search-input"))
+        }
+
+        .CloseOverlay => {
+            if s.settings_open {
+                s.settings_open = false
+            } else if !s.inspected_id.is_empty() {
+                s.inspected_id = ""
+            }
+        }
+
+        // ── Fetch responses ──────────────────────────────────────────────────
+        .JobsFetched(res) => {
+            s.loading = false
+            s.refreshing = false
+            match move res {
+                .Ok(rep) => {
+                    decode_jobs_feed_into(mut s, rep.text())
+                    record_first_seen(mut s)
+                }
+                .Err(_) => {
+                    if s.jobs.is_empty() { s.error = "Unable to load jobs.json feed." }
+                }
+            }
+        }
+        .LocationsAutoFetched(res) => {
+            if res is .Ok(rep) {
+                s.locations_auto = decode_locations_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .LocationsManualFetched(res) => {
+            if res is .Ok(rep) {
+                s.locations_manual = decode_locations_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .RatingsAutoFetched(res) => {
+            if res is .Ok(rep) {
+                s.ratings_auto = decode_ratings_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .RatingsManualFetched(res) => {
+            if res is .Ok(rep) {
+                s.ratings_manual = decode_ratings_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .IntelAutoFetched(res) => {
+            if res is .Ok(rep) {
+                s.intel_auto = decode_intel_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .IntelManualFetched(res) => {
+            if res is .Ok(rep) {
+                s.intel_manual = decode_intel_into(rep.text())
+                s.map_state_rev += 1
+            }
+        }
+        .HistoryFetched(res) => {
+            if res is .Ok(rep) {
+                let hist = std.json.decode<vienna_core.JobHistory>(rep.text()) catch { _ => vienna_core.JobHistory {} }
+                if !hist.snapshots.is_empty() { s.history = move hist }
+            }
+        }
+        .ArchiveFetched(res) => {
+            if res is .Ok(rep) {
+                let xs = std.json.decode<Vec<vienna_core.Job>>(rep.text()) catch { _ => [] }
+                s.archive = move xs
+            }
+        }
+
+        // ── View & filter controls ───────────────────────────────────────────
+        .SetView(vw) => {
+            s.view = vw
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetTrack(tr) => {
+            s.filters.track = tr
+            if s.filters.pipeline == "shortlisted" { s.filters.pipeline = "all" }
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .ToggleShortlistOnly => {
+            s.filters.pipeline = if s.filters.pipeline == "shortlisted" { "all" } else { "shortlisted" }
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetSearch(q) => {
+            s.filters.search = q
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .ClearSearch => {
+            s.filters.search = ""
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetLang(l) => {
+            s.filters.lang = l
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetSort(so) => {
+            s.filters.sort_by = so
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetTier(ti) => {
+            s.filters.tier = ti
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetRecency(r) => {
+            s.filters.recency = r
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetSalMin(mn) => {
+            s.sal_min_text = mn.clone()
+            s.filters.salary_min = parse_i64_opt(mn)
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetSalMax(mx) => {
+            s.sal_max_text = mx.clone()
+            s.filters.salary_max = parse_i64_opt(mx)
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .ResetFilters => {
+            s.filters = vienna_core.FilterParams { sort_by: "match", ..vienna_core.FilterParams {} }
+            s.sal_min_text = ""
+            s.sal_max_text = ""
+            s.filter_ops += 1
+            s.map_state_rev += 1
+            sync_url(s, mut c)
+        }
+        .SetAnalyticsScope(sc) => {
+            s.analytics_scope = sc
+        }
+
+        // ── Map controls ─────────────────────────────────────────────────────
+        .SetMapStyle(st) => {
+            s.map_style = st
+            s.map_state_rev += 1
+        }
+        .SetMapRadius(km) => {
+            s.map_radius_km = km
+            s.map_state_rev += 1
+        }
+        .ToggleMapRings => {
+            s.map_show_rings = !s.map_show_rings
+            s.map_state_rev += 1
+        }
+        .SetMapRailTab(t) => {
+            s.map_rail_tab = t
+        }
+        .MapCenterHome => {
+            emit_map_action(mut s, "{\"kind\":\"center_home\"}")
+        }
+        .MapFitAll => {
+            emit_map_action(mut s, "{\"kind\":\"fit_all\"}")
+        }
+        .MapFocusCompany(cid) => {
+            s.selected_map_id = cid.clone()
+            emit_map_action(mut s, "{\"kind\":\"focus_company\",\"id\":${std.json.encode(cid)}}")
+        }
+
+        // ── Shortlist, Pipeline, Drawer ──────────────────────────────────────
+        .ToggleShortlist(cid) => {
+            let cur = get_pipeline_entry(s.pipeline, cid)
+            let is_saved = match cur {
+                .Some(e) => e.status == "saved" || e.status == "applied" || e.status == "interview",
+                .None => false,
+            }
+            if is_saved {
+                set_pipeline_entry(mut s.pipeline, cid, .None)
+            } else {
+                let day = if s.now_ms > 0 { vienna_core.format_day_key(s.now_ms / vienna_core.DAY_MS) } else { "" }
+                set_pipeline_entry(mut s.pipeline, cid, .Some(vienna_core.PipelineEntry { status: "saved", updated_at: day }))
+            }
+            emit_persist_one(mut s, vienna_core.PIPELINE_STORAGE_KEY, std.json.encode(pipeline_vec_to_map(s.pipeline)))
+        }
+        .SetPipelineStatus(cid, st) => {
+            if st.is_empty() || st == "clear" || st == "none" {
+                set_pipeline_entry(mut s.pipeline, cid, .None)
+            } else {
+                let day = if s.now_ms > 0 { vienna_core.format_day_key(s.now_ms / vienna_core.DAY_MS) } else { "" }
+                set_pipeline_entry(mut s.pipeline, cid, .Some(vienna_core.PipelineEntry { status: st, updated_at: day }))
+            }
+            emit_persist_one(mut s, vienna_core.PIPELINE_STORAGE_KEY, std.json.encode(pipeline_vec_to_map(s.pipeline)))
+        }
+        .InspectCompany(cid, tab) => {
+            s.settings_open = false
+            s.inspected_id = cid.clone()
+            s.inspected_tab = if tab.is_empty() { "salary" } else { tab }
+            populate_drawer_drafts(mut s, cid)
+        }
+        .SetDrawerTab(tab) => {
+            s.inspected_tab = tab
+        }
+        .CloseDrawer => {
+            s.inspected_id = ""
+        }
+
+        // ── Drawer review form ───────────────────────────────────────────────
+        .SetRevKununu(v) => { s.rev_kununu = v; s.rev_saved = false }
+        .SetRevGlassdoor(v) => { s.rev_glassdoor = v; s.rev_saved = false }
+        .SetRevSalary(v) => { s.rev_salary = v; s.rev_saved = false }
+        .SetRevNotes(v) => { s.rev_notes = v; s.rev_saved = false }
+        .SaveReview => {
+            if !s.inspected_id.is_empty() {
+                let nk = norm_key_of_company_id(s.inspected_id)
+                let rev = vienna_core.UserReviewOverlay {
+                    kununu: parse_opt_rating(s.rev_kununu),
+                    glassdoor: parse_opt_rating(s.rev_glassdoor),
+                    reported_salary: parse_opt_salary(s.rev_salary),
+                    notes: s.rev_notes.trim(),
+                }
+                upsert_review(mut s.user_reviews, nk, rev)
+                s.rev_saved = true
+                emit_persist_one(mut s, vienna_core.REVIEWS_STORAGE_KEY, std.json.encode(review_vec_to_map(s.user_reviews)))
+            }
+        }
+
+        // ── Drawer intel editor ──────────────────────────────────────────────
+        .ToggleIntelEdit => { s.intel_editing = !s.intel_editing }
+        .SetIntelArchetype(v) => { s.intel_archetype = v }
+        .SetIntelComp(v) => { s.intel_comp = parse_tier_i64(v, s.intel_comp) }
+        .SetIntelBrand(v) => { s.intel_brand = parse_tier_i64(v, s.intel_brand) }
+        .SetIntelMobility(v) => { s.intel_mobility = parse_tier_i64(v, s.intel_mobility) }
+        .SetIntelEng(v) => { s.intel_eng = parse_tier_i64(v, s.intel_eng) }
+        .SetIntelSummary(v) => { s.intel_summary = v }
+        .SaveIntel => {
+            if !s.inspected_id.is_empty() {
+                let nk = norm_key_of_company_id(s.inspected_id)
+                let entry = vienna_core.CompanyIntelEntry {
+                    archetype: .Some(s.intel_archetype.clone()),
+                    comp_tier: .Some(s.intel_comp.to_f64()),
+                    brand_signal: .Some(s.intel_brand.to_f64()),
+                    mobility_into_swe_ai: .Some(s.intel_mobility.to_f64()),
+                    engineering_bar: .Some(s.intel_eng.to_f64()),
+                    summary: .Some(s.intel_summary.trim()),
+                    confidence: .Some("high"),
+                    sources: ["user"],
+                    ..vienna_core.CompanyIntelEntry {}
+                }
+                upsert_intel(mut s.user_intel, nk, entry)
+                s.intel_editing = false
+                emit_persist_one(mut s, vienna_core.COMPANY_INTEL_STORAGE_KEY, std.json.encode(intel_vec_to_map(s.user_intel)))
+            }
+        }
+
+        // ── Settings modal ───────────────────────────────────────────────────
+        .OpenSettings => {
+            open_settings_draft(mut s)
+        }
+        .CloseSettings => {
+            s.settings_open = false
+        }
+        .DraftGerman(v) => { s.draft_profile.german_level = v }
+        .DraftFloor(v) => {
+            let n = parse_i64_opt(v) ?? s.draft_profile.salary_floor
+            if n >= 30 && n <= 300 { s.draft_profile.salary_floor = n }
+        }
+        .DraftTarget(v) => {
+            let n = parse_i64_opt(v) ?? s.draft_profile.salary_target
+            if n >= 30 && n <= 300 { s.draft_profile.salary_target = n }
+        }
+        .DraftCommute(v) => {
+            let n = parse_i64_opt(v) ?? s.draft_profile.max_commute_km
+            if n >= 1 && n <= 80 { s.draft_profile.max_commute_km = n }
+        }
+        .DraftSkills(v) => { s.draft_skills = v }
+        .DraftAddress(v) => { s.draft_profile.home.address = v; s.geocode_error = "" }
+        .DraftPreset(id) => {
+            s.draft_profile.eval_preset = id.clone()
+            s.draft_profile.eval_weights = vienna_core.preset_weights(id)
+        }
+        .DraftWeight(field, raw) => {
+            let w = parse_i64_opt(raw) ?? 10
+            let clamped = if w < 0 { 0 } else if w > 60 { 60 } else { w }
+            s.draft_profile.eval_preset = "custom"
+            if field == "companyValue" { s.draft_profile.eval_weights.company_value = clamped }
+            else if field == "trajectory" { s.draft_profile.eval_weights.trajectory = clamped }
+            else if field == "cvSynergy" { s.draft_profile.eval_weights.cv_synergy = clamped }
+            else if field == "compensation" { s.draft_profile.eval_weights.compensation = clamped }
+            else if field == "commute" { s.draft_profile.eval_weights.commute = clamped }
+            else if field == "hygiene" { s.draft_profile.eval_weights.hygiene = clamped }
+        }
+        .LookupAddress => {
+            let q = s.draft_profile.home.address.trim()
+            if q.is_empty() {
+                s.geocode_error = "Enter a Vienna address or district first."
+            } else {
+                s.geocode_busy = true
+                s.geocode_status = ""
+                s.geocode_error = ""
+                let url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=at&q=${vienna_core.percent_encode(q)}"
+                c.fetch("nom_search", url)
+            }
+        }
+        .NominatimSearchFetched(res) => {
+            s.geocode_busy = false
+            match move res {
+                .Ok(rep) => {
+                    let hits = std.json.decode<Vec<NominatimHit>>(rep.text()) catch { _ => [] }
+                    if hits.is_empty() {
+                        s.geocode_error = "Address not found in Austria. Try adding 'Wien' or a postcode."
+                    } else {
+                        let lat = parse_f64_opt(hits[0].lat) ?? 48.2082
+                        let lng = parse_f64_opt(hits[0].lon) ?? 16.3738
+                        s.draft_profile.home.lat = lat
+                        s.draft_profile.home.lng = lng
+                        s.geocode_status = "Located: ${vienna_core.truncate_chars(hits[0].display_name, 64)}"
+                    }
+                }
+                .Err(_) => {
+                    s.geocode_error = "Geocoding lookup failed (offline or rate-limited)."
+                }
+            }
+        }
+        .NominatimReverseFetched(res) => {
+            if res is .Ok(rep) {
+                let rev = std.json.decode<NominatimReverse>(rep.text()) catch { _ => NominatimReverse {} }
+                if !rev.display_name.is_empty() {
+                    s.profile.home.address = vienna_core.truncate_chars(rev.display_name, 64)
+                    emit_persist_one(mut s, vienna_core.PROFILE_STORAGE_KEY, std.json.encode(s.profile))
+                    s.map_state_rev += 1
+                }
+            }
+        }
+        .LoadSampleProfile => {
+            s.draft_profile = vienna_core.Profile {
+                home: vienna_core.HomeLocation {
+                    lat: 48.2188,
+                    lng: 16.3924,
+                    address: "Praterstern, 1020 Wien",
+                    label: "Home",
+                },
+                german_level: "basic",
+                salary_floor: 75,
+                salary_target: 92,
+                max_commute_km: 7,
+                target_skills: ["Python", "TypeScript", "Playwright", "CI/CD", "LLM", "Docker", "Kubernetes"],
+                eval_preset: "balanced",
+                eval_weights: vienna_core.EvalWeights {},
+                ..vienna_core.default_profile()
+            }
+            s.draft_skills = "Python, TypeScript, Playwright, CI/CD, LLM, Docker, Kubernetes"
+            s.geocode_status = "Loaded sample Senior SDET / AI Vienna profile."
+        }
+        .SaveSettings => {
+            let parts = s.draft_skills.split(",")
+            let skills: Vec<str> = []
+            for i in 0..parts.len() {
+                let t = parts[i].trim()
+                if !t.is_empty() { skills.push(t) }
+            }
+            s.draft_profile.target_skills = skills
+            s.profile = s.draft_profile.clone()
+            s.settings_open = false
+            s.map_state_rev += 1
+            emit_persist_one(mut s, vienna_core.PROFILE_STORAGE_KEY, std.json.encode(s.profile))
+        }
+        .ExportBackup => {
+            let payload = BackupPayload {
+                version: 1,
+                profile: s.profile.clone(),
+                pipeline: pipeline_vec_to_map(s.pipeline),
+                reviews: review_vec_to_map(s.user_reviews),
+                companyIntel: intel_vec_to_map(s.user_intel),
+            }
+            s.download_json = std.json.encode(payload)
+            s.download_rev += 1
+        }
+        .SetImportText(v) => {
+            s.import_text = v
+            s.import_error = ""
+            s.import_status = ""
+        }
+        .ApplyImportBackup => {
+            let raw = s.import_text.trim()
+            if raw.is_empty() {
+                s.import_error = "Paste a previously exported JSON backup first."
+            } else {
+                let parsed = std.json.decode<BackupPayload>(raw) catch {
+                    _ => {
+                        s.import_error = "Invalid JSON backup format."
+                        return
+                    }
+                }
+                s.profile = parsed.profile.clone()
+                s.draft_profile = parsed.profile
+                s.draft_skills = std.text.join(s.profile.target_skills, ", ")
+                s.pipeline = pipeline_map_to_vec(parsed.pipeline)
+                s.user_reviews = review_map_to_vec(parsed.reviews)
+                s.user_intel = intel_map_to_vec(parsed.companyIntel)
+                s.import_status = "Restored profile, shortlist, reviews, and company intel."
+                s.import_error = ""
+                s.map_state_rev += 1
+                emit_persist_all(mut s)
+            }
+        }
+    }
+}

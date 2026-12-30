@@ -1,0 +1,225 @@
+/// Pure ISO-8601 date/time parsing (civil calendar math, zero host Clock imports),
+/// listing recency, and feed health derivation.
+namespace vienna_core
+
+pub const DAY_MS: i64 = 86_400_000
+pub const HOUR_MS: i64 = 3_600_000
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = month + (if month > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+pub struct CivilDate {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+/// Howard Hinnant's days-to-civil algorithm.
+pub fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = if m <= 2 { y + 1 } else { y }
+    CivilDate { year, month: m, day: d }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000${n}" }
+    else if n < 100 { "00${n}" }
+    else if n < 1000 { "0${n}" }
+    else { "${n}" }
+}
+
+pub fn format_day_key(epoch_days: i64) -> str {
+    let c = civil_from_days(epoch_days)
+    "${pad4(c.year)}-${pad2(c.month)}-${pad2(c.day)}"
+}
+
+pub fn format_hhmm_local(epoch_ms: i64, tz_offset_min: i64) -> str {
+    if epoch_ms <= 0 { return "" }
+    // JS getTimezoneOffset() is UTC - local (e.g. -60 for CET)
+    let local_sec = (epoch_ms / 1000) - tz_offset_min * 60
+    let rem = local_sec % 86400
+    let sec_day = if rem < 0 { rem + 86400 } else { rem }
+    let hh = sec_day / 3600
+    let mm = (sec_day % 3600) / 60
+    "${pad2(hh)}:${pad2(mm)}"
+}
+
+priv fn parse_digits(s: str, start: u64, len: u64) -> Option<i64> {
+    if start + len > s.len() { return .None }
+    let acc: i64 = 0
+    for i in 0..len {
+        let b = s.byte(start + i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parses `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS(.fff)(Z|+HH:MM|-HH:MM)` into UTC epoch milliseconds.
+pub fn parse_iso_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() < 10 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let .Some(year) = parse_digits(s, 0, 4) else { return .None }
+    let .Some(month) = parse_digits(s, 5, 2) else { return .None }
+    let .Some(day) = parse_digits(s, 8, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+
+    let days = days_from_civil(year, month, day)
+    let ms = days * DAY_MS
+    if s.len() < 19 || (s.byte(10) != 'T' && s.byte(10) != ' ') {
+        return .Some(ms)
+    }
+    let .Some(hh) = parse_digits(s, 11, 2) else { return .Some(ms) }
+    let .Some(mm) = parse_digits(s, 14, 2) else { return .Some(ms) }
+    let .Some(ss) = parse_digits(s, 17, 2) else { return .Some(ms) }
+    let total = ms + (hh * 3600 + mm * 60 + ss) * 1000
+
+    // Skip optional fractional seconds and check timezone offset (+HH:MM / -HH:MM)
+    let pos: u64 = 19
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' { pos += 1 }
+    }
+    if pos + 5 < s.len() && (s.byte(pos) == '+' || s.byte(pos) == '-') {
+        let sign: i64 = if s.byte(pos) == '+' { 1 } else { -1 }
+        if parse_digits(s, pos + 1, 2) is .Some(oh) && parse_digits(s, pos + 4, 2) is .Some(om) {
+            return .Some(total - sign * (oh * 60 + om) * 60_000)
+        }
+    }
+    .Some(total)
+}
+
+pub fn day_key_of(raw: str) -> Option<str> {
+    let .Some(ms) = parse_iso_ms(raw) else { return .None }
+    let d = if ms >= 0 { ms / DAY_MS } else { (ms - DAY_MS + 1) / DAY_MS }
+    .Some(format_day_key(d))
+}
+
+pub struct ListingDateInfo {
+    pub timestamp: Option<str>
+    pub kind: str
+    pub confidence: str
+}
+
+pub fn listing_date(job: Job) -> ListingDateInfo {
+    if job.published_at is .Some(pub_ts) {
+        if parse_iso_ms(pub_ts).is_some() {
+            return ListingDateInfo {
+                timestamp: .Some(pub_ts.clone()),
+                kind: "published",
+                confidence: match job.published_at_confidence { .Some(c) => c.clone(), .None => "high" },
+            }
+        }
+    }
+    if job.first_seen_at is .Some(fs_ts) {
+        if parse_iso_ms(fs_ts).is_some() {
+            return ListingDateInfo {
+                timestamp: .Some(fs_ts.clone()),
+                kind: "discovered",
+                confidence: "low",
+            }
+        }
+    }
+    ListingDateInfo { timestamp: .None, kind: "unknown", confidence: "unknown" }
+}
+
+pub fn age_in_days(timestamp: Option<str>, now_ms: i64) -> Option<i64> {
+    let .Some(ts) = timestamp else { return .None }
+    let .Some(t_ms) = parse_iso_ms(ts) else { return .None }
+    if now_ms <= t_ms { return .Some(0) }
+    .Some((now_ms - t_ms) / DAY_MS)
+}
+
+pub fn format_listing_age(job: Job, now_ms: i64) -> str {
+    let info = listing_date(job)
+    let .Some(days) = age_in_days(info.timestamp, now_ms) else { return "Date unknown" }
+    let age = if days == 0 { "today" } else if days == 1 { "1 day ago" } else { "${days}d ago" }
+    let verb = if info.kind == "published" { "Posted" } else { "Discovered" }
+    "${verb} ${age}"
+}
+
+pub fn matches_recency(job: Job, value: str, now_ms: i64) -> bool {
+    if value.is_empty() || value == "all" { return true }
+    let info = listing_date(job)
+    if value == "unknown" { return info.timestamp.is_none() }
+    let days = std.num.parse_i64(value) ?? 0
+    if days <= 0 { return false }
+    let .Some(ts) = info.timestamp else { return false }
+    let .Some(t_ms) = parse_iso_ms(ts) else { return false }
+    now_ms - t_ms <= days * DAY_MS
+}
+
+pub fn derive_feed_health(feed: JobsFeed, now_ms: i64, stale_after_hours: f64 = 48.0) -> FeedHealth {
+    let ts: Option<str> = if feed.last_fully_successful_at is .Some(t) {
+        .Some(t.clone())
+    } else if feed.last_verified is .Some(t) {
+        .Some(t.clone())
+    } else if feed.last_updated is .Some(t) {
+        .Some(t.clone())
+    } else {
+        .None
+    }
+
+    let valid = false
+    let age_hours: f64 = 99999.0
+    if ts is .Some(s) {
+        if parse_iso_ms(s) is .Some(t_ms) {
+            valid = true
+            let diff = if now_ms > t_ms { (now_ms - t_ms).to_f64() } else { 0.0 }
+            age_hours = diff / 3_600_000.0
+        }
+    }
+
+    let stale = !valid || age_hours > stale_after_hours
+    let partial = feed.partial
+    let warning = false
+    let keys = feed.source_health.keys_view()
+    for i in 0..keys.len() {
+        if feed.source_health.lookup(keys[i]) is .Some(sh) {
+            if sh.status == "partial" || sh.status == "error" { partial = true }
+            if sh.status == "unavailable" || sh.status == "healthy-with-warnings" { warning = true }
+        }
+    }
+
+    let status = if stale { "stale" } else if partial { "partial" } else if warning { "warning" } else { "fresh" }
+    let age_label = if !valid {
+        "unknown"
+    } else if age_hours < 1.0 {
+        "less than an hour ago"
+    } else if age_hours < 24.0 {
+        "${std.f64.floor(age_hours).to_i64()}h ago"
+    } else {
+        "${std.f64.floor(age_hours / 24.0).to_i64()}d ago"
+    }
+
+    FeedHealth {
+        status,
+        stale,
+        partial,
+        warning,
+        timestamp: ts,
+        age_hours,
+        age_label,
+    }
+}

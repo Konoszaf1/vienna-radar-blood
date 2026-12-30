@@ -1,0 +1,10 @@
+# Build artifacts & local caches
+target/
+dist/
+.blood/
+*.wasm
+
+# External CI-only E2E harness dependencies & reports
+ci-e2e/node_modules/
+ci-e2e/playwright-report/
+ci-e2e/test-results/

@@ -1,0 +1,291 @@
+/// MapView with Blood-computed coordinates/stacking/popups and vendored <vienna-map> Leaflet shell.
+namespace vienna_ui
+
+@derive(Eq, Show, Default, std.Json)
+struct MapPinPayload {
+    pub id: str = ""
+    pub name: str = ""
+    pub lat: f64 = 0.0
+    pub lng: f64 = 0.0
+    pub color: str = "#6366f1"
+    pub trackColor: str = "#6366f1"
+    pub salaryLabel: str = ""
+    pub estimate: i64 = 0
+    pub stemPx: u64 = 0
+    pub popupHtml: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct MapStatePayload {
+    pub home: Vec<f64> = []
+    pub homeAddress: str = ""
+    pub tileUrl: str = ""
+    pub tileAttribution: str = ""
+    pub tileFilter: str = "dark-osm"
+    pub subdomains: str = ""
+    pub showRings: bool = true
+    pub companies: Vec<MapPinPayload> = []
+}
+
+struct MappedCompanyRow {
+    pub company: vienna_core.CompanyEntry
+    pub lat: f64
+    pub lng: f64
+    pub dist_km: f64
+    pub commute_label: str
+    pub salary: vienna_core.CompanySalary
+    pub match_res: vienna_core.CareerMove
+}
+
+pub fn draw_map_view(s: State, d: DerivedView, mut v: web.View<Msg>) {
+    let mapped_entries: Vec<vienna_core.CompanyEntry> = []
+    let mapped: Vec<MappedCompanyRow> = []
+    let unmapped: Vec<vienna_core.CompanyEntry> = []
+
+    for i in 0..d.filtered.len() {
+        let c = d.filtered[i]
+        let comm_opt = d.commutes.lookup(c.id)
+        let sal = d.salaries.lookup(c.id) ?? vienna_core.CompanySalary {}
+        let mr = d.matches.lookup(c.id) ?? vienna_core.CareerMove {}
+        if c.lat is .Some(lat) && c.lng is .Some(lng) && !vienna_core.is_generic_vienna_coord(c.lat, c.lng) {
+            let dist = match comm_opt {
+                .Some(cm) => cm.distance_km ?? vienna_core.haversine_km(s.profile.home.lat, s.profile.home.lng, lat, lng),
+                .None => vienna_core.haversine_km(s.profile.home.lat, s.profile.home.lng, lat, lng),
+            }
+            if s.map_radius_km > 0.0 && dist > s.map_radius_km {
+                continue
+            }
+            let clbl = match comm_opt {
+                .Some(cm) => cm.short_label.clone(),
+                .None => "${vienna_core.format_f64_1(dist)} km",
+            }
+            mapped_entries.push(c.clone())
+            mapped.push(MappedCompanyRow {
+                company: c.clone(),
+                lat,
+                lng,
+                dist_km: dist,
+                commute_label: clbl,
+                salary: sal,
+                match_res: mr,
+            })
+        } else {
+            unmapped.push(c.clone())
+        }
+    }
+
+    let stack_map = vienna_core.compute_stacking_index(mapped_entries)
+    let pins: Vec<MapPinPayload> = []
+    for i in 0..mapped.len() {
+        let r = mapped[i]
+        let stack_pos = stack_map.lookup(r.company.id) ?? 0u64
+        let col = vienna_core.salary_color(r.salary.best)
+        let tcol = vienna_core.track_color(r.company.primary_track)
+        let est = r.salary.best ?? 0
+        let sal_lbl = if est > 0 { "€${est}k" } else { "—" }
+        let popup = vienna_core.build_popup_html(r.company, .Some(r.salary.clone()), r.dist_km, if s.feed_partial { "partial" } else { "fresh" })
+        pins.push(MapPinPayload {
+            id: r.company.id.clone(),
+            name: r.company.name.clone(),
+            lat: r.lat,
+            lng: r.lng,
+            color: col,
+            trackColor: tcol,
+            salaryLabel: sal_lbl,
+            estimate: est,
+            stemPx: vienna_core.stem_height(stack_pos, 26),
+            popupHtml: popup,
+        })
+    }
+
+    let tile_cfg = vienna_core.map_tile_config(s.map_style)
+    let map_payload = MapStatePayload {
+        home: [s.profile.home.lat, s.profile.home.lng],
+        homeAddress: s.profile.home.address.clone(),
+        tileUrl: tile_cfg.url,
+        tileAttribution: tile_cfg.attribution,
+        tileFilter: tile_cfg.tile_filter,
+        subdomains: tile_cfg.subdomains,
+        showRings: s.map_show_rings,
+        companies: pins,
+    }
+    let map_json = std.json.encode(map_payload)
+
+    v.section(web.Attrs { class: "vr-map-shell", label: "Vienna commute map" }) { v =>
+        v.attr("data-testid", "map-view")
+
+        // Top toolbar
+        v.div(web.Attrs { class: "vr-map-topbar" }) { v =>
+            v.div(web.Attrs { class: "vr-map-legend" }) { v =>
+                draw_legend_item(mut v, "#10b981", "≥ €70k")
+                draw_legend_item(mut v, "#f59e0b", "€60–69k")
+                draw_legend_item(mut v, "#fb923c", "€55–59k")
+                draw_legend_item(mut v, "#ef4444", "< €55k")
+            }
+
+            v.div(web.Attrs { class: "vr-map-controls" }) { v =>
+                // Map style segmented group
+                v.div(web.Attrs { class: "vr-seg-group", role: "group", label: "Map theme" }) { v =>
+                    let styles = [("dark", "Dark"), ("basemap-at", "Vienna Gray"), ("street", "Light")]
+                    for i in 0..styles.len() {
+                        let (st_id, st_lbl) = styles[i]
+                        let active = s.map_style == st_id
+                        let k_st = "msty-${st_id}"
+                        v.el("button", web.Attrs {
+                            key: k_st,
+                            class: if active { "vr-seg-btn vr-seg-btn-active" } else { "vr-seg-btn" },
+                        }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.SetMapStyle(st_id.clone()))
+                            v.text(st_lbl)
+                        }
+                    }
+                }
+
+                // Radius segmented group
+                v.div(web.Attrs { class: "vr-seg-group", role: "group", label: "Commute radius filter" }) { v =>
+                    let radii: Vec<(f64, str)> = [(0.0, "All"), (2.0, "2 km"), (5.0, "5 km"), (10.0, "10 km")]
+                    for i in 0..radii.len() {
+                        let (rk, rlbl) = radii[i]
+                        let active = std.f64.abs(s.map_radius_km - rk) < 0.01
+                        let k_rd = "mrad-${rlbl}"
+                        v.el("button", web.Attrs {
+                            key: k_rd,
+                            class: if active { "vr-seg-btn vr-seg-btn-active" } else { "vr-seg-btn" },
+                        }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.SetMapRadius(rk))
+                            v.text(rlbl)
+                        }
+                    }
+                }
+
+                v.el("button", web.Attrs {
+                    key: "map-rings",
+                    class: if s.map_show_rings { "vr-tool-btn vr-tool-btn-active" } else { "vr-tool-btn" },
+                }) { v =>
+                    v.attr("type", "button")
+                    v.aria(.Pressed(s.map_show_rings))
+                    v.on_click(.ToggleMapRings)
+                    v.text("Rings")
+                }
+                v.el("button", web.Attrs { key: "map-home", class: "vr-tool-btn" }) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.MapCenterHome)
+                    v.text("Home")
+                }
+                v.el("button", web.Attrs { key: "map-fit", class: "vr-tool-btn" }) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.MapFitAll)
+                    v.text("Fit all")
+                }
+            }
+        }
+
+        // Split side rail + <vienna-map>
+        v.div(web.Attrs { class: "vr-map-split" }) { v =>
+            v.aside(web.Attrs { class: "vr-rail", label: "Mapped companies list" }) { v =>
+                v.div(web.Attrs { class: "vr-rail-tabs", role: "tablist" }) { v =>
+                    v.el("button", web.Attrs {
+                        key: "rtab-mapped",
+                        class: if s.map_rail_tab == "mapped" { "vr-rail-tab vr-rail-tab-active" } else { "vr-rail-tab" },
+                        role: "tab",
+                    }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.SetMapRailTab("mapped"))
+                        v.text("Mapped (${mapped.len()})")
+                    }
+                    v.el("button", web.Attrs {
+                        key: "rtab-unmapped",
+                        class: if s.map_rail_tab == "unmapped" { "vr-rail-tab vr-rail-tab-active" } else { "vr-rail-tab" },
+                        role: "tab",
+                    }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.SetMapRailTab("unmapped"))
+                        v.text("Remote / Unmapped (${unmapped.len()})")
+                    }
+                }
+
+                v.div(web.Attrs { class: "vr-rail-list" }) { v =>
+                    if s.map_rail_tab == "mapped" {
+                        for i in 0..mapped.len() {
+                            let r = mapped[i]
+                            let sel = s.selected_map_id == r.company.id
+                            let est = r.salary.best ?? 0
+                            let k_rm = "rmap-${r.company.id}"
+                            let k_rf = "rfocus-${r.company.id}"
+                            let k_ri = "rinsp-${r.company.id}"
+                            let l_ri = "Inspect ${r.company.name}"
+                            v.div(web.Attrs {
+                                key: k_rm,
+                                class: if sel { "vr-rail-item vr-rail-item-selected" } else { "vr-rail-item" },
+                            }) { v =>
+                                v.el("button", web.Attrs { key: k_rf, class: "vr-rail-main" }) { v =>
+                                    v.attr("type", "button")
+                                    v.on_click(.MapFocusCompany(r.company.id.clone()))
+                                    v.div(web.Attrs { class: "vr-rail-top" }) { v =>
+                                        v.span(web.Attrs { class: "vr-track-dot" }) { v =>
+                                            v.attr("style", "background:${vienna_core.salary_color(r.salary.best)}")
+                                        }
+                                        v.span(web.Attrs { class: "vr-rail-name" }) { v => v.text(r.company.name) }
+                                        v.span(web.Attrs { class: "vr-tier-mark" }) { v =>
+                                            v.attr("data-tier", r.match_res.grade)
+                                            v.text("${r.match_res.grade} ${r.match_res.score}")
+                                        }
+                                    }
+                                    v.div(web.Attrs { class: "vr-rail-sub" }) { v =>
+                                        v.span { v => v.text(r.commute_label) }
+                                        v.span { v => v.text(if est > 0 { "€${est}k" } else { "—" }) }
+                                    }
+                                }
+                                v.el("button", web.Attrs { key: k_ri, class: "vr-rail-inspect", label: l_ri }) { v =>
+                                    v.attr("type", "button")
+                                    v.on_click(.InspectCompany(r.company.id.clone(), "salary"))
+                                    v.text("→")
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..unmapped.len() {
+                            let c = unmapped[i]
+                            let sal = d.salaries.lookup(c.id) ?? vienna_core.CompanySalary {}
+                            let est = sal.best ?? 0
+                            let k_ru = "runm-${c.id}"
+                            let k_rui = "runm-insp-${c.id}"
+                            v.div(web.Attrs { key: k_ru, class: "vr-rail-item" }) { v =>
+                                v.el("button", web.Attrs { key: k_rui, class: "vr-rail-main" }) { v =>
+                                    v.attr("type", "button")
+                                    v.on_click(.InspectCompany(c.id.clone(), "salary"))
+                                    v.div(web.Attrs { class: "vr-rail-top" }) { v =>
+                                        v.span(web.Attrs { class: "vr-rail-name" }) { v => v.text(c.name) }
+                                        v.span(web.Attrs { class: "vr-role-est" }) { v => v.text(if est > 0 { "€${est}k" } else { "—" }) }
+                                    }
+                                    v.div(web.Attrs { class: "vr-rail-sub" }) { v =>
+                                        v.span { v => v.text(if c.remote_only { "Remote" } else { "Address pending" }) }
+                                        v.span { v => v.text("${c.open_roles.len()} role(s)") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.div(web.Attrs { class: "vr-map-stage" }) { v =>
+                v.el("vienna-map", web.Attrs { key: "leaflet-host" }) { v =>
+                    v.attr("data-map-state", map_json)
+                    v.attr("data-state-rev", "${s.map_state_rev}")
+                    v.attr("data-action-json", s.map_action_json)
+                    v.attr("data-action-rev", "${s.map_action_rev}")
+                }
+            }
+        }
+    }
+}
+
+fn draw_legend_item(mut v: web.View<Msg>, color: str, label: str) {
+    v.span(web.Attrs { class: "vr-legend-item" }) { v =>
+        v.span(web.Attrs { class: "vr-track-dot" }) { v => v.attr("style", "background:${color}") }
+        v.text(label)
+    }
+}

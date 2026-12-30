@@ -1,0 +1,20 @@
+/// Pure domain models, 2026 Austrian IT-KV salary model, Career Move scoring,
+/// filtering, sorting, analytics, and map helpers. Zero host capabilities.
+Package {
+    name: "vienna_core"
+    src: "."
+    caps: []
+    deps: [
+        Dep {
+            name: "web",
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git",
+                rev: "84b98590412bd3a321cf437b4eb7f6838eec04ff",
+                path: "pkg/web",
+            },
+        }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

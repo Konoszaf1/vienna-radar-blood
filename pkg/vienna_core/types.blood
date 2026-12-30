@@ -1,0 +1,436 @@
+/// All typed data structures shared across vienna_core, vienna_ui, vienna_site, and vienna_pipeline.
+namespace vienna_core
+
+pub const APP_NAME: str = "Vienna Engineering Radar"
+
+pub const PROFILE_STORAGE_KEY: str = "vienna-set-dashboard-profile"
+pub const PIPELINE_STORAGE_KEY: str = "vienna-set-dashboard-pipeline"
+pub const REVIEWS_STORAGE_KEY: str = "vienna-set-dashboard-reviews"
+pub const COMPANY_INTEL_STORAGE_KEY: str = "vienna-radar-company-intel"
+pub const FIRST_SEEN_STORAGE_KEY: str = "sdet-first-seen"
+
+pub const DEFAULT_HOME_LAT: f64 = 48.2082
+pub const DEFAULT_HOME_LNG: f64 = 16.3738
+pub const DEFAULT_HOME_ADDRESS: str = "Stephansplatz, 1010 Wien"
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct RoleSignals {
+    pub ownership: Vec<str> = []
+    pub ai_depth: Vec<str> = []
+    pub coding_depth: Vec<str> = []
+    pub red_flags: Vec<str> = []
+    pub work_mode: str = "unknown"
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct Job {
+    pub id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub company: str = ""
+    pub source_company: str = ""
+    pub source: str = ""
+    pub track: str = ""
+    pub address: Option<str> = .None
+    pub city: Option<str> = .None
+    pub zip: Option<str> = .None
+    pub location: Option<str> = .None
+    pub lat: Option<f64> = .None
+    pub lng: Option<f64> = .None
+    pub tech_stack: Vec<str> = []
+    pub lang_req: str = "unknown"
+    pub remote_mode: str = "unknown"
+    pub advertised_salary_min: Option<f64> = .None
+    pub advertised_salary_max: Option<f64> = .None
+    pub reported_salary: Option<f64> = .None
+    pub kununu_score: Option<f64> = .None
+    pub glassdoor_score: Option<f64> = .None
+    pub company_website: Option<str> = .None
+    pub url_aliases: Vec<str> = []
+    pub sources: Vec<str> = []
+    pub first_seen_at: Option<str> = .None
+    pub last_seen_at: Option<str> = .None
+    pub published_at: Option<str> = .None
+    pub published_at_source: Option<str> = .None
+    pub published_at_confidence: Option<str> = .None
+    pub status: str = "open"
+    pub verification_status: str = ""
+    pub verification_reason: Option<str> = .None
+    pub consecutive_misses: i64 = 0
+    pub consecutive_dead_checks: i64 = 0
+    pub last_checked_at: Option<str> = .None
+    pub role_signals: Option<RoleSignals> = .None
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct SourceHealthEntry {
+    pub status: str = "unknown"
+    pub count: i64 = 0
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct JobsFeed {
+    pub last_updated: Option<str> = .None
+    pub last_verified: Option<str> = .None
+    pub last_fully_successful_at: Option<str> = .None
+    pub partial: bool = false
+    pub source_health: Map<str, SourceHealthEntry> = Map.new()
+    pub jobs: Vec<Job> = []
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct HistorySnapshot {
+    pub date: str = ""
+    pub active_jobs: i64 = 0
+    pub active_companies: i64 = 0
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct JobHistory {
+    pub snapshots: Vec<HistorySnapshot> = []
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct LocationEntry {
+    pub lat: Option<f64> = .None
+    pub lng: Option<f64> = .None
+    pub address: Option<str> = .None
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct RatingSourceRecord {
+    pub score: Option<f64> = .None
+    pub reviews: Option<i64> = .None
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct CompanyRatingEntry {
+    pub kununu: Option<RatingSourceRecord> = .None
+    pub glassdoor: Option<RatingSourceRecord> = .None
+    pub reported_salary: Option<f64> = .None
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct CompanyIntelEntry {
+    pub archetype: Option<str> = .None
+    pub engineering_bar: Option<f64> = .None
+    pub brand_signal: Option<f64> = .None
+    pub mobility_into_swe_ai: Option<f64> = .None
+    pub comp_tier: Option<f64> = .None
+    pub relationship: Option<str> = .None
+    pub tax_exempt: Option<bool> = .None
+    pub confidence: Option<str> = .None
+    pub summary: Option<str> = .None
+    pub website: Option<str> = .None
+    pub sitelinks: Option<i64> = .None
+    pub sources: Vec<str> = []
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct UserReviewOverlay {
+    pub kununu: Option<f64> = .None
+    pub glassdoor: Option<f64> = .None
+    pub reported_salary: Option<f64> = .None
+    pub notes: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct PipelineEntry {
+    pub status: str = "none"
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct HomeLocation {
+    pub lat: f64 = DEFAULT_HOME_LAT
+    pub lng: f64 = DEFAULT_HOME_LNG
+    pub address: str = DEFAULT_HOME_ADDRESS
+    pub label: str = "Home"
+}
+
+@derive(Copy, Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct EvalWeights {
+    pub company_value: i64 = 28
+    pub trajectory: i64 = 24
+    pub cv_synergy: i64 = 18
+    pub compensation: i64 = 15
+    pub commute: i64 = 10
+    pub hygiene: i64 = 5
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+pub struct Profile {
+    pub home: HomeLocation = HomeLocation {}
+    pub german_level: str = "fluent"
+    pub english_level: str = "fluent"
+    pub role_level: str = "mid-senior"
+    pub target_role: str = "SDET / AI / Python SWE"
+    pub target_tracks: Vec<str> = []
+    pub target_skills: Vec<str> = []
+    pub salary_floor: i64 = 60
+    pub salary_target: i64 = 75
+    pub salary_stretch: i64 = 90
+    pub years_experience: i64 = 5
+    pub max_commute_km: i64 = 15
+    pub eval_preset: str = "balanced"
+    pub eval_weights: EvalWeights = EvalWeights {}
+}
+
+pub fn default_profile() -> Profile {
+    Profile {
+        home: HomeLocation {},
+        german_level: "fluent",
+        english_level: "fluent",
+        role_level: "mid-senior",
+        target_role: "SDET / AI / Python SWE",
+        target_tracks: ["sdet", "ai-eng", "swe-python", "swe-platform"],
+        target_skills: [
+            "Python", "Java", "Playwright", "Kubernetes", "Docker", "Helm",
+            "Django", "PostgreSQL", "CI/CD", "RAG", "LLM", "MCP",
+            "Grafana", "k6", "REST APIs",
+        ],
+        salary_floor: 60,
+        salary_target: 75,
+        salary_stretch: 90,
+        years_experience: 5,
+        max_commute_km: 15,
+        eval_preset: "balanced",
+        eval_weights: EvalWeights {},
+    }
+}
+
+// ── Derived View Models ──────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CompanyEntry {
+    pub id: str = ""
+    pub normalized_key: str = ""
+    pub name: str = ""
+    pub district: str = "Unknown"
+    pub address: str = ""
+    pub lat: Option<f64> = .None
+    pub lng: Option<f64> = .None
+    pub location_source: str = "unresolved"
+    pub kununu_rating: Option<f64> = .None
+    pub tech_stack: Vec<str> = []
+    pub job_url: str = ""
+    pub lang_req: str = "unknown"
+    pub primary_track: str = "sdet"
+    pub tracks: Vec<str> = []
+    pub open_roles: Vec<Job> = []
+    pub first_seen: Option<str> = .None
+    pub remote_only: bool = false
+    pub matching_role_count: u64 = 0
+    pub total_role_count: u64 = 0
+    pub matching_salary_best: Option<i64> = .None
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct SalaryFactor {
+    pub label: str = ""
+    pub category: str = ""
+    pub delta_min: f64 = 0.0
+    pub delta_target: f64 = 0.0
+    pub delta_max: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct NetEstimate {
+    pub annual_gross: i64 = 0
+    pub monthly_gross_14: i64 = 0
+    pub regular_month_net: i64 = 0
+    pub sonderzahlung_net: i64 = 0
+    pub avg_monthly_net_14: i64 = 0
+    pub annual_net: i64 = 0
+    pub effective_deduction_pct: i64 = 0
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct SalaryRange {
+    pub min: i64 = 0
+    pub target: i64 = 0
+    pub max: i64 = 0
+    pub stated_floor: Option<i64> = .None
+    pub floor_regime: str = ""
+    pub evidence: str = "market-model"
+    pub evidence_tier: u8 = 4
+    pub confidence: str = "medium-low"
+    pub label: str = "Vienna market band"
+    pub level: str = "regular"
+    pub benchmark_floor: f64 = 55.4
+    pub it_kv_delta_pct: Option<i64> = .None
+    pub tax_exempt: bool = false
+    pub net_estimate: Option<NetEstimate> = .None
+    pub reasons: Vec<str> = []
+    pub factors: Vec<SalaryFactor> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct RoleSalary {
+    pub id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub range: SalaryRange = SalaryRange {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CompanySalary {
+    pub best: Option<i64> = .None
+    pub best_range: Option<SalaryRange> = .None
+    pub roles: Vec<RoleSalary> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct SalaryFit {
+    pub status: str = "neutral"
+    pub label: str = "Market benchmark"
+    pub delta_to_target: i64 = 0
+    pub delta_to_floor: Option<i64> = .None
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CommuteInfo {
+    pub distance_km: Option<f64> = .None
+    pub est_minutes: i64 = 0
+    pub mode_label: str = ""
+    pub short_label: str = ""
+    pub tier: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ReviewSourceItem {
+    pub id: str = ""
+    pub label: str = ""
+    pub score: f64 = 0.0
+    pub reviews: Option<i64> = .None
+    pub origin: str = "feed"
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ResearchLinks {
+    pub kununu_search: str = ""
+    pub glassdoor_search: str = ""
+    pub levels_search: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CompanyReviews {
+    pub kununu: Option<f64> = .None
+    pub kununu_reviews: Option<i64> = .None
+    pub glassdoor: Option<f64> = .None
+    pub reported_salary: Option<i64> = .None
+    pub composite: Option<f64> = .None
+    pub sources: Vec<ReviewSourceItem> = []
+    pub tier: str = "unrated"
+    pub tier_label: str = "Unrated"
+    pub confidence: str = "No public score yet"
+    pub notes: str = ""
+    pub has_user_override: bool = false
+    pub links: ResearchLinks = ResearchLinks {}
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct CompanyDimensions {
+    pub engineering_bar: f64 = 3.3
+    pub brand_signal: f64 = 3.0
+    pub mobility_into_swe_ai: f64 = 3.3
+    pub comp_tier: f64 = 3.2
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CompanyValue {
+    pub score: i64 = 58
+    pub tier: str = "B"
+    pub archetype: str = "unknown"
+    pub archetype_label: str = "Uncurated Org"
+    pub confidence: str = "uncurated"
+    pub sources: Vec<str> = []
+    pub website: Option<str> = .None
+    pub sitelinks: Option<i64> = .None
+    pub relationship: str = "none"
+    pub tax_exempt: bool = false
+    pub summary: str = ""
+    pub dimensions: CompanyDimensions = CompanyDimensions {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct MovePillar {
+    pub key: str = ""
+    pub label: str = ""
+    pub pct: i64 = 0
+    pub max: i64 = 0
+    pub earned: i64 = 0
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct TransitionBridge {
+    pub headline: str = ""
+    pub transfers: Vec<str> = []
+    pub prep_focus: Vec<str> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct CareerMove {
+    pub score: i64 = 0
+    pub raw_total: i64 = 0
+    pub sort_priority: i64 = 0
+    pub grade: str = "C"
+    pub verdict: str = ""
+    pub company_value: CompanyValue = CompanyValue {}
+    pub caps_applied: Vec<str> = []
+    pub matched_skills: Vec<str> = []
+    pub transition_bridge: TransitionBridge = TransitionBridge {}
+    pub breakdown: Vec<MovePillar> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FeedHealth {
+    pub status: str = "fresh"
+    pub stale: bool = false
+    pub partial: bool = false
+    pub warning: bool = false
+    pub timestamp: Option<str> = .None
+    pub age_hours: f64 = 0.0
+    pub age_label: str = "unknown"
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ChartDatum {
+    pub name: str = ""
+    pub key: str = ""
+    pub value: i64 = 0
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct LinePoint {
+    pub x: str = ""
+    pub y: i64 = 0
+    pub delta: i64 = 0
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct MarketPulse {
+    pub week_ago_jobs: Option<i64> = .None
+    pub current_jobs: Option<i64> = .None
+    pub jobs_delta: Option<i64> = .None
+    pub week_ago_companies: Option<i64> = .None
+    pub current_companies: Option<i64> = .None
+    pub companies_delta: Option<i64> = .None
+}

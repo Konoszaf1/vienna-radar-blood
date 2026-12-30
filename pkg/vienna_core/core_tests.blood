@@ -1,0 +1,148 @@
+/// Unit tests + property-based tests (std.Tape) for vienna_core.
+namespace vienna_core
+
+test "normalize_company_name handles Austrian suffixes, umlauts, and part-of" {
+    assert normalize_company_name("Bitpanda GmbH") == "bitpanda"
+    assert normalize_company_name("Österreichische Post AG") == "österreichische post"
+    assert normalize_company_name("Acme Austria Ges.m.b.H.") == "acme"
+    assert normalize_company_name("Foo Bar GmbH & Co KG") == "foo bar"
+    assert normalize_company_name("Dynatrace — part of Thoma Bravo") == "dynatrace"
+    assert normalize_company_name("Erste Digital GmbH") == "erste digital"
+}
+
+test "property: normalize_company_name is idempotent" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let parts: [str; 8] = ["Dynatrace", "Österreich", "GmbH", "AG", "&", "Co KG", "part of X", "Wien-Tech"]
+    let chosen: Vec<str> = []
+    let k = tape.pick(5) + 1
+    for _ in 0..k {
+        let idx = tape.pick(8)
+        chosen.push(parts[idx].clone())
+    }
+    let raw = std.text.join(chosen, " ")
+    let once = normalize_company_name(raw)
+    let twice = normalize_company_name(once)
+    assert once == twice
+}
+
+test "salary model estimates 2026 Austrian 14-payment net accurately" {
+    let .Some(net) = estimate_austrian_net(70.0) else { assert false; return }
+    assert net.annual_gross == 70_000
+    assert net.monthly_gross_14 == 5_000
+    assert net.annual_net > 40_000 && net.annual_net < 55_000
+    assert net.sonderzahlung_net > net.regular_month_net
+    assert net.effective_deduction_pct > 25 && net.effective_deduction_pct < 45
+}
+
+test "property: Austrian net pay is strictly positive, below gross, and monotonic" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let g1 = (tape.pick(120) + 25).to_f64()
+    let g2 = g1 + (tape.pick(40) + 1).to_f64()
+    let .Some(n1) = estimate_austrian_net(g1) else { assert false; return }
+    let .Some(n2) = estimate_austrian_net(g2) else { assert false; return }
+    assert n1.annual_net > 0 && n1.annual_net < n1.annual_gross
+    assert n2.annual_net >= n1.annual_net
+}
+
+test "property: advertised floor salary target is monotonic and valid" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let f1 = (tape.pick(45) + 40).to_f64()
+    let f2 = f1 + (tape.pick(20) + 1).to_f64()
+    let j1 = Job { title: "Senior SDET", track: "sdet", advertised_salary_min: .Some(f1 * 1000.0), ..Job {} }
+    let j2 = Job { title: "Senior SDET", track: "sdet", advertised_salary_min: .Some(f2 * 1000.0), ..Job {} }
+    let r1 = estimate_salary_range(j1, .None)
+    let r2 = estimate_salary_range(j2, .None)
+    assert r1.min <= r1.target && r1.target <= r1.max
+    assert r2.min <= r2.target && r2.target <= r2.max
+    assert r2.target >= r1.target
+}
+
+test "property: normalize_eval_weights sums to 100" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let raw = EvalWeights {
+        company_value: tape.pick(60).to_i64(),
+        trajectory: tape.pick(60).to_i64(),
+        cv_synergy: tape.pick(60).to_i64(),
+        compensation: tape.pick(60).to_i64(),
+        commute: tape.pick(60).to_i64(),
+        hygiene: tape.pick(60).to_i64(),
+    }
+    let norm = normalize_eval_weights(raw)
+    let sum = norm.company_value + norm.trajectory + norm.cv_synergy + norm.compensation + norm.commute + norm.hygiene
+    assert sum == 100
+}
+
+test "role track classification covers all 4 tracks" {
+    assert resolve_role_track(Job { title: "Senior SDET Playwright", ..Job {} }) == "sdet"
+    assert resolve_role_track(Job { title: "Applied AI Engineer (m/w/d)", ..Job {} }) == "ai-eng"
+    assert resolve_role_track(Job { title: "Platform Engineer Kubernetes", ..Job {} }) == "swe-platform"
+    assert resolve_role_track(Job { title: "Senior Python Backend Engineer", ..Job {} }) == "swe-python"
+}
+
+test "haversine, district_label, and generic Vienna filter" {
+    let d = haversine_km(48.2082, 16.3738, 48.2082, 16.3738)
+    assert d < 0.001
+    let d2 = haversine_km(48.2082, 16.3738, 48.2498, 16.4649)
+    assert d2 > 7.5 && d2 < 9.0
+    assert district_label(["Rennweg 97, 1030 Wien"]) == "3. Bezirk"
+    assert district_label(["1220 Wien"]) == "22. Bezirk"
+    assert is_generic_vienna_coord(.Some(48.2083537), .Some(16.3725042))
+    assert !is_generic_vienna_coord(.Some(48.2498), .Some(16.4649))
+}
+
+test "ISO-8601 parsing and listing recency" {
+    let .Some(ms1) = parse_iso_ms("2026-12-21T00:00:00+00:00") else { assert false; return }
+    let .Some(ms2) = parse_iso_ms("2026-12-29T00:00:00Z") else { assert false; return }
+    assert (ms2 - ms1) == 8 * DAY_MS
+    assert day_key_of("2026-12-29T15:46:15.410618+00:00") == .Some("2026-12-29")
+    let job = Job { published_at: .Some("2026-12-28T00:00:00Z"), ..Job {} }
+    assert matches_recency(job, "3", ms2)
+    assert !matches_recency(Job { published_at: .Some("2026-11-01T00:00:00Z"), ..Job {} }, "7", ms2)
+}
+
+test "career move model applies red-flag cap to recruiters and ranks product tech higher" {
+    let now_ms = parse_iso_ms("2026-12-29T12:00:00Z") ?? 0
+    let rec_co = CompanyEntry {
+        id: "co-acme-recruiting",
+        normalized_key: "acme recruiting",
+        name: "Acme Recruiting GmbH",
+        primary_track: "sdet",
+        open_roles: [Job { title: "Senior SDET", company: "Acme Recruiting GmbH", verification_status: "alive", ..Job {} }],
+        ..CompanyEntry {}
+    }
+    let mv_rec = evaluate_career_move(rec_co, .None, .None, default_profile(), .None, Map.new(), .None, now_ms)
+    assert mv_rec.score <= 35
+    assert mv_rec.company_value.tier == "Avoid"
+
+    let prod_co = CompanyEntry {
+        id: "co-dynatrace",
+        normalized_key: "dynatrace",
+        name: "Dynatrace",
+        primary_track: "ai-eng",
+        tech_stack: ["Python", "Kubernetes", "LLM", "RAG"],
+        open_roles: [Job { title: "Senior AI Engineer", company: "Dynatrace", track: "ai-eng", verification_status: "alive", published_at: .Some("2026-12-28T00:00:00Z"), ..Job {} }],
+        ..CompanyEntry {}
+    }
+    let intel: Map<str, CompanyIntelEntry> = Map.new()
+    intel.insert("dynatrace", CompanyIntelEntry {
+        archetype: .Some("product-tech"),
+        engineering_bar: .Some(4.7),
+        brand_signal: .Some(4.8),
+        mobility_into_swe_ai: .Some(4.6),
+        comp_tier: .Some(4.5),
+        confidence: .Some("curated"),
+        ..CompanyIntelEntry {}
+    })
+    let mv_prod = evaluate_career_move(prod_co, .None, .None, default_profile(), .None, intel, .None, now_ms)
+    assert mv_prod.company_value.tier == "S"
+    assert mv_prod.score > mv_rec.score + 35
+}
+
+test "JobsFeed decodes real camelCase JSON feed" {
+    let raw = r#"{"lastUpdated":"2026-12-29T15:46:15Z","partial":false,"jobs":[{"id":"job-1","url":"https://example.com/1","title":"Senior SDET","company":"Bitpanda GmbH","track":"sdet","techStack":["Playwright","Python"],"langReq":"en","advertisedSalaryMin":72000}]}"#
+    let feed = std.json.decode<JobsFeed>(raw) catch { _ => JobsFeed {} }
+    assert feed.jobs.len() == 1
+    assert feed.jobs[0].company == "Bitpanda GmbH"
+    assert feed.jobs[0].tech_stack.len() == 2
+    assert feed.jobs[0].advertised_salary_min == .Some(72000.0)
+}

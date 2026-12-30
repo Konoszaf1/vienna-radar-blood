@@ -1,0 +1,518 @@
+/// Application state, props, messages, and Wire-compatible lookup helpers for vienna_ui.
+namespace vienna_ui
+
+// ── Wire-compatible key-value entries (std.Map does not derive web.Wire) ─────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct PipelineKV {
+    pub key: str = ""
+    pub val: vienna_core.PipelineEntry = vienna_core.PipelineEntry {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ReviewKV {
+    pub key: str = ""
+    pub val: vienna_core.UserReviewOverlay = vienna_core.UserReviewOverlay {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct IntelKV {
+    pub key: str = ""
+    pub val: vienna_core.CompanyIntelEntry = vienna_core.CompanyIntelEntry {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FirstSeenKV {
+    pub key: str = ""
+    pub val: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct LocationKV {
+    pub key: str = ""
+    pub val: vienna_core.LocationEntry = vienna_core.LocationEntry {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct RatingKV {
+    pub key: str = ""
+    pub val: vienna_core.CompanyRatingEntry = vienna_core.CompanyRatingEntry {}
+}
+
+// ── Island Props & State ─────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    pub base_path: str = "/vienna-radar-blood"
+    pub build_ts_ms: i64 = 0
+    pub initial_jobs_json: str = ""
+    pub initial_locations_json: str = ""
+    pub initial_locations_manual_json: str = ""
+    pub initial_ratings_json: str = ""
+    pub initial_ratings_manual_json: str = ""
+    pub initial_intel_auto_json: str = ""
+    pub initial_intel_manual_json: str = ""
+    pub initial_history_json: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub base_path: str = "/vienna-radar-blood"
+    pub now_ms: i64 = 0
+    pub tz_offset_min: i64 = -60
+
+    // Raw feeds
+    pub jobs: Vec<vienna_core.Job> = []
+    pub last_updated: Option<str> = .None
+    pub last_verified: Option<str> = .None
+    pub last_fully_successful_at: Option<str> = .None
+    pub feed_partial: bool = false
+    pub history: vienna_core.JobHistory = vienna_core.JobHistory {}
+    pub archive: Vec<vienna_core.Job> = []
+    pub locations_auto: Vec<LocationKV> = []
+    pub locations_manual: Vec<LocationKV> = []
+    pub ratings_auto: Vec<RatingKV> = []
+    pub ratings_manual: Vec<RatingKV> = []
+    pub intel_auto: Vec<IntelKV> = []
+    pub intel_manual: Vec<IntelKV> = []
+
+    // User persisted data (synced with localStorage via <vienna-bridge>)
+    pub profile: vienna_core.Profile = vienna_core.Profile {}
+    pub pipeline: Vec<PipelineKV> = []
+    pub user_reviews: Vec<ReviewKV> = []
+    pub user_intel: Vec<IntelKV> = []
+    pub first_seen: Vec<FirstSeenKV> = []
+
+    // Navigation & filters
+    pub view: str = "grid"
+    pub filters: vienna_core.FilterParams = vienna_core.FilterParams {}
+    pub sal_min_text: str = ""
+    pub sal_max_text: str = ""
+    pub analytics_scope: str = "market"
+
+    // Map controls
+    pub map_style: str = "dark"
+    pub map_radius_km: f64 = 0.0
+    pub map_show_rings: bool = true
+    pub map_rail_tab: str = "mapped"
+    pub selected_map_id: str = ""
+    pub map_state_rev: u64 = 1
+    pub map_action_rev: u64 = 0
+    pub map_action_json: str = ""
+
+    // Overlays
+    pub inspected_id: str = ""
+    pub inspected_tab: str = "salary"
+    pub settings_open: bool = false
+
+    // Settings modal draft
+    pub draft_profile: vienna_core.Profile = vienna_core.Profile {}
+    pub draft_skills: str = ""
+    pub geocode_busy: bool = false
+    pub geocode_status: str = ""
+    pub geocode_error: str = ""
+    pub import_text: str = ""
+    pub import_status: str = ""
+    pub import_error: str = ""
+
+    // Drawer draft forms
+    pub rev_kununu: str = ""
+    pub rev_glassdoor: str = ""
+    pub rev_salary: str = ""
+    pub rev_notes: str = ""
+    pub rev_saved: bool = false
+    pub intel_editing: bool = false
+    pub intel_archetype: str = "austrian_tech"
+    pub intel_comp: i64 = 3
+    pub intel_brand: i64 = 3
+    pub intel_mobility: i64 = 3
+    pub intel_eng: i64 = 3
+    pub intel_summary: str = ""
+
+    // Host bridge outbound attributes
+    pub persist_rev: u64 = 0
+    pub persist_json: str = ""
+    pub download_rev: u64 = 0
+    pub download_json: str = ""
+
+    // Fetch & telemetry status
+    pub loading: bool = false
+    pub refreshing: bool = false
+    pub error: str = ""
+    pub filter_ops: u64 = 0
+}
+
+pub enum Msg {
+    NoOp
+    HostSync(str)
+    RefreshAll
+    FocusSearch
+    CloseOverlay
+
+    // Fetches
+    JobsFetched(Result<web.Reply, web.FetchErr>)
+    LocationsAutoFetched(Result<web.Reply, web.FetchErr>)
+    LocationsManualFetched(Result<web.Reply, web.FetchErr>)
+    RatingsAutoFetched(Result<web.Reply, web.FetchErr>)
+    RatingsManualFetched(Result<web.Reply, web.FetchErr>)
+    IntelAutoFetched(Result<web.Reply, web.FetchErr>)
+    IntelManualFetched(Result<web.Reply, web.FetchErr>)
+    HistoryFetched(Result<web.Reply, web.FetchErr>)
+    ArchiveFetched(Result<web.Reply, web.FetchErr>)
+    NominatimSearchFetched(Result<web.Reply, web.FetchErr>)
+    NominatimReverseFetched(Result<web.Reply, web.FetchErr>)
+
+    // View & filter controls
+    SetView(str)
+    SetTrack(str)
+    ToggleShortlistOnly
+    SetSearch(str)
+    ClearSearch
+    SetLang(str)
+    SetSort(str)
+    SetTier(str)
+    SetRecency(str)
+    SetSalMin(str)
+    SetSalMax(str)
+    ResetFilters
+    SetAnalyticsScope(str)
+
+    // Map controls
+    SetMapStyle(str)
+    SetMapRadius(f64)
+    ToggleMapRings
+    SetMapRailTab(str)
+    MapCenterHome
+    MapFitAll
+    MapFocusCompany(str)
+
+    // Company interactions
+    ToggleShortlist(str)
+    SetPipelineStatus(str, str)
+    InspectCompany(str, str)
+    SetDrawerTab(str)
+    CloseDrawer
+
+    // Drawer review form
+    SetRevKununu(str)
+    SetRevGlassdoor(str)
+    SetRevSalary(str)
+    SetRevNotes(str)
+    SaveReview
+
+    // Drawer intel editor
+    ToggleIntelEdit
+    SetIntelArchetype(str)
+    SetIntelComp(str)
+    SetIntelBrand(str)
+    SetIntelMobility(str)
+    SetIntelEng(str)
+    SetIntelSummary(str)
+    SaveIntel
+
+    // Settings modal
+    OpenSettings
+    CloseSettings
+    DraftGerman(str)
+    DraftFloor(str)
+    DraftTarget(str)
+    DraftCommute(str)
+    DraftSkills(str)
+    DraftAddress(str)
+    DraftPreset(str)
+    DraftWeight(str, str)
+    LookupAddress
+    LoadSampleProfile
+    SaveSettings
+    ExportBackup
+    SetImportText(str)
+    ApplyImportBackup
+}
+
+// ── KV conversion helpers ────────────────────────────────────────────────────
+
+pub fn loc_vec_to_map(xs: [LocationKV]) -> Map<str, vienna_core.LocationEntry> {
+    let m: Map<str, vienna_core.LocationEntry> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn loc_map_to_vec(m: Map<str, vienna_core.LocationEntry>) -> Vec<LocationKV> {
+    let out: Vec<LocationKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(LocationKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn rating_vec_to_map(xs: [RatingKV]) -> Map<str, vienna_core.CompanyRatingEntry> {
+    let m: Map<str, vienna_core.CompanyRatingEntry> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn rating_map_to_vec(m: Map<str, vienna_core.CompanyRatingEntry>) -> Vec<RatingKV> {
+    let out: Vec<RatingKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(RatingKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn intel_vec_to_map(xs: [IntelKV]) -> Map<str, vienna_core.CompanyIntelEntry> {
+    let m: Map<str, vienna_core.CompanyIntelEntry> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn intel_map_to_vec(m: Map<str, vienna_core.CompanyIntelEntry>) -> Vec<IntelKV> {
+    let out: Vec<IntelKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(IntelKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn pipeline_vec_to_map(xs: [PipelineKV]) -> Map<str, vienna_core.PipelineEntry> {
+    let m: Map<str, vienna_core.PipelineEntry> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn pipeline_map_to_vec(m: Map<str, vienna_core.PipelineEntry>) -> Vec<PipelineKV> {
+    let out: Vec<PipelineKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(PipelineKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn review_vec_to_map(xs: [ReviewKV]) -> Map<str, vienna_core.UserReviewOverlay> {
+    let m: Map<str, vienna_core.UserReviewOverlay> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn review_map_to_vec(m: Map<str, vienna_core.UserReviewOverlay>) -> Vec<ReviewKV> {
+    let out: Vec<ReviewKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(ReviewKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn first_seen_vec_to_map(xs: [FirstSeenKV]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..xs.len() { m.insert(xs[i].key.clone(), xs[i].val.clone()) }
+    m
+}
+
+pub fn first_seen_map_to_vec(m: Map<str, str>) -> Vec<FirstSeenKV> {
+    let out: Vec<FirstSeenKV> = []
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) { out.push(FirstSeenKV { key: k.clone(), val: v }) }
+    }
+    out
+}
+
+pub fn get_pipeline_entry(xs: [PipelineKV], id: str) -> Option<vienna_core.PipelineEntry> {
+    for i in 0..xs.len() {
+        if xs[i].key == id { return .Some(xs[i].val.clone()) }
+    }
+    .None
+}
+
+pub fn set_pipeline_entry(mut xs: Vec<PipelineKV>, id: str, entry: Option<vienna_core.PipelineEntry>) {
+    let out: Vec<PipelineKV> = []
+    let replaced = false
+    for i in 0..xs.len() {
+        if xs[i].key == id {
+            if entry is .Some(e) {
+                out.push(PipelineKV { key: id.clone(), val: e.clone() })
+            }
+            replaced = true
+        } else {
+            out.push(xs[i].clone())
+        }
+    }
+    if !replaced {
+        if entry is .Some(e) {
+            out.push(PipelineKV { key: id.clone(), val: e.clone() })
+        }
+    }
+    xs = out
+}
+
+pub fn shortlist_count(xs: [PipelineKV]) -> i64 {
+    let n: i64 = 0
+    for i in 0..xs.len() {
+        let st = xs[i].val.status
+        if st == "saved" || st == "applied" || st == "interview" { n += 1 }
+    }
+    n
+}
+
+pub fn upsert_review(mut xs: Vec<ReviewKV>, id: str, rev: vienna_core.UserReviewOverlay) {
+    for i in 0..xs.len() {
+        if xs[i].key == id {
+            xs[i].val = rev.clone()
+            return
+        }
+    }
+    xs.push(ReviewKV { key: id.clone(), val: rev.clone() })
+}
+
+pub fn upsert_intel(mut xs: Vec<IntelKV>, id: str, entry: vienna_core.CompanyIntelEntry) {
+    for i in 0..xs.len() {
+        if xs[i].key == id {
+            xs[i].val = entry.clone()
+            return
+        }
+    }
+    xs.push(IntelKV { key: id.clone(), val: entry.clone() })
+}
+
+// ── Derived view snapshot ────────────────────────────────────────────────────
+
+pub struct DerivedView {
+    pub all_companies: Vec<vienna_core.CompanyEntry>
+    pub filtered: Vec<vienna_core.CompanyEntry>
+    pub intel: Map<str, vienna_core.CompanyIntelEntry>
+    pub user_intel: Map<str, vienna_core.CompanyIntelEntry>
+    pub pipeline: Map<str, vienna_core.PipelineEntry>
+    pub first_seen: Map<str, str>
+    pub salaries: Map<str, vienna_core.CompanySalary>
+    pub commutes: Map<str, vienna_core.CommuteInfo>
+    pub reviews: Map<str, vienna_core.CompanyReviews>
+    pub matches: Map<str, vienna_core.CareerMove>
+}
+
+pub fn compute_company_salary(
+    c: vienna_core.CompanyEntry,
+    ctx: vienna_core.SalaryContext,
+) -> vienna_core.CompanySalary {
+    let role_sals: Vec<vienna_core.RoleSalary> = []
+    let best: Option<i64> = .None
+    let best_range: Option<vienna_core.SalaryRange> = .None
+
+    for i in 0..c.open_roles.len() {
+        let r = c.open_roles[i]
+        let rng = vienna_core.estimate_salary_range(r, .Some(ctx.clone()))
+        let is_better = match best {
+            .None => true,
+            .Some(b) => rng.target > b,
+        }
+        if is_better {
+            best = .Some(rng.target)
+            best_range = .Some(rng.clone())
+        }
+        role_sals.push(vienna_core.RoleSalary {
+            id: r.id.clone(),
+            url: r.url.clone(),
+            title: r.title.clone(),
+            range: move rng,
+        })
+    }
+
+    vienna_core.CompanySalary { best, best_range, roles: role_sals }
+}
+
+pub fn compute_derived(s: State) -> DerivedView {
+    let first_seen = first_seen_vec_to_map(s.first_seen)
+    let locations_auto = loc_vec_to_map(s.locations_auto)
+    let locations_manual = loc_vec_to_map(s.locations_manual)
+    let ratings = rating_vec_to_map(s.ratings_auto)
+    let ratings_manual = rating_vec_to_map(s.ratings_manual)
+    let user_reviews = review_vec_to_map(s.user_reviews)
+    let user_intel = intel_vec_to_map(s.user_intel)
+    let intel = vienna_core.merge_company_intel_registries(
+        intel_vec_to_map(s.intel_auto),
+        intel_vec_to_map(s.intel_manual),
+    )
+    let pipeline = pipeline_vec_to_map(s.pipeline)
+
+    let all_companies = vienna_core.group_companies(
+        s.jobs,
+        first_seen,
+        locations_auto,
+        locations_manual,
+    )
+
+    let salaries: Map<str, vienna_core.CompanySalary> = Map.new()
+    let commutes: Map<str, vienna_core.CommuteInfo> = Map.new()
+    let reviews: Map<str, vienna_core.CompanyReviews> = Map.new()
+    let matches: Map<str, vienna_core.CareerMove> = Map.new()
+
+    for i in 0..all_companies.len() {
+        let c = all_companies[i]
+        let urev = user_reviews.lookup(c.normalized_key)
+        let rev = vienna_core.resolve_company_reviews(c.name, c.open_roles, ratings, ratings_manual, urev)
+        let uintel = user_intel.lookup(c.normalized_key)
+        let merged_ie = match uintel {
+            .Some(ui) => Option.Some(ui.clone()),
+            .None => intel.lookup(c.normalized_key),
+        }
+        let sal_ctx = match merged_ie {
+            .Some(ie) => vienna_core.SalaryContext {
+                archetype: ie.archetype ?? "unknown",
+                comp_tier: ie.comp_tier ?? 3.2,
+                tax_exempt: ie.tax_exempt ?? false,
+            },
+            .None => vienna_core.SalaryContext {},
+        }
+        let sal = compute_company_salary(c, sal_ctx)
+        let comm_opt = vienna_core.compute_commute_info(c, s.profile.home.lat, s.profile.home.lng)
+        if comm_opt is .Some(cm) {
+            commutes.insert(c.id.clone(), cm.clone())
+        }
+        let mres = vienna_core.evaluate_career_move(
+            c,
+            .Some(sal.clone()),
+            .Some(rev.clone()),
+            s.profile,
+            comm_opt,
+            intel,
+            uintel,
+            s.now_ms,
+        )
+        salaries.insert(c.id.clone(), sal)
+        reviews.insert(c.id.clone(), rev)
+        matches.insert(c.id.clone(), mres)
+    }
+
+    let filtered = vienna_core.filter_and_sort(
+        all_companies,
+        s.filters,
+        salaries,
+        pipeline,
+        commutes,
+        matches,
+        reviews,
+        s.now_ms,
+    )
+
+    DerivedView {
+        all_companies,
+        filtered,
+        intel,
+        user_intel,
+        pipeline,
+        first_seen,
+        salaries,
+        commutes,
+        reviews,
+        matches,
+    }
+}

@@ -1,0 +1,384 @@
+/// Concurrent structured Vienna ATS JSON scrapers (Greenhouse, Lever, Ashby, SmartRecruiters, Personio)
+/// powered by Blood's pkg/http Client.execute_all.
+namespace vienna_pipeline
+
+@derive(Eq, Show, Default, std.Json)
+pub struct AtsBoardConfig {
+    pub company: str = ""
+    pub provider: str = ""
+    pub slug: str = ""
+    pub city: str = "Wien"
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct AtsRegistry {
+    pub boards: Vec<AtsBoardConfig> = []
+}
+
+// ── Greenhouse JSON schema ───────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, std.Json)
+struct GhLocation {
+    pub name: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct GhJob {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub absolute_url: str = ""
+    pub updated_at: str = ""
+    pub first_published: str = ""
+    pub content: str = ""
+    pub location: GhLocation = GhLocation {}
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct GhResponse {
+    pub jobs: Vec<GhJob> = []
+}
+
+// ── Lever JSON schema ────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, std.Json)
+struct LeverCategories {
+    pub location: str = ""
+    pub team: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct LeverJob {
+    pub id: str = ""
+    pub text: str = ""
+    pub hostedUrl: str = ""
+    pub createdAt: i64 = 0
+    pub descriptionPlain: str = ""
+    pub categories: LeverCategories = LeverCategories {}
+}
+
+// ── Ashby JSON schema ────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, std.Json)
+struct AshbyJob {
+    pub id: str = ""
+    pub title: str = ""
+    pub location: str = ""
+    pub jobUrl: str = ""
+    pub publishedAt: str = ""
+    pub descriptionPlain: str = ""
+    pub isRemote: bool = false
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct AshbyResponse {
+    pub jobs: Vec<AshbyJob> = []
+}
+
+// ── SmartRecruiters JSON schema ──────────────────────────────────────────────
+
+@derive(Eq, Show, Default, std.Json)
+struct SrLocation {
+    pub city: str = ""
+    pub country: str = ""
+    pub remote: bool = false
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct SrPosting {
+    pub id: str = ""
+    pub name: str = ""
+    pub releasedDate: str = ""
+    pub ref: str = ""
+    pub location: SrLocation = SrLocation {}
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct SrResponse {
+    pub content: Vec<SrPosting> = []
+}
+
+pub fn ats_board_url(b: AtsBoardConfig) -> str {
+    if b.provider == "greenhouse" {
+        return "https://boards-api.greenhouse.io/v1/boards/${b.slug}/jobs?content=true"
+    }
+    if b.provider == "lever" {
+        return "https://api.lever.co/v0/postings/${b.slug}?mode=json"
+    }
+    if b.provider == "ashby" {
+        return "https://api.ashbyhq.com/posting-api/job-board/${b.slug}"
+    }
+    if b.provider == "smartrecruiters" {
+        return "https://api.smartrecruiters.com/v1/companies/${b.slug}/postings?limit=100"
+    }
+    if b.provider == "personio" {
+        return "https://${b.slug}.jobs.personio.de/search.json"
+    }
+    ""
+}
+
+pub fn parse_greenhouse_jobs(board: AtsBoardConfig, body: str, now_iso: str) -> Vec<vienna_core.Job> {
+    let resp = std.json.decode<GhResponse>(body) catch { _ => return [] }
+    let out: Vec<vienna_core.Job> = []
+    for i in 0..resp.jobs.len() {
+        let g = resp.jobs[i]
+        if !is_vienna_or_austria_location(g.location.name) { continue }
+        let .Some(track) = validate_and_classify_title(g.title) else { continue }
+        let plain = strip_html_tags(g.content)
+        let (smin, smax) = extract_salary_bounds("${g.title} ${plain}")
+        let pub_ts: Option<str> = if !g.first_published.is_empty() {
+            .Some(g.first_published.clone())
+        } else if !g.updated_at.is_empty() {
+            .Some(g.updated_at.clone())
+        } else {
+            .None
+        }
+        out.push(vienna_core.Job {
+            id: "job-gh-${board.slug}-${g.id}",
+            url: g.absolute_url.clone(),
+            title: g.title.trim(),
+            company: board.company.clone(),
+            source_company: board.company.clone(),
+            source: "ats-greenhouse",
+            track,
+            city: .Some(board.city.clone()),
+            location: .Some(g.location.name.clone()),
+            tech_stack: extract_tech_stack("${g.title} ${plain}"),
+            lang_req: detect_lang_req(g.title, plain),
+            advertised_salary_min: smin,
+            advertised_salary_max: smax,
+            url_aliases: [g.absolute_url.clone()],
+            sources: ["ats-greenhouse"],
+            first_seen_at: .Some(now_iso.clone()),
+            last_seen_at: .Some(now_iso.clone()),
+            published_at: pub_ts,
+            published_at_source: .Some("greenhouse-api"),
+            published_at_confidence: .Some("high"),
+            status: "open",
+            verification_status: "alive",
+            role_signals: .Some(extract_role_signals(g.title, plain)),
+            ..vienna_core.Job {}
+        })
+    }
+    out
+}
+
+pub fn parse_lever_jobs(board: AtsBoardConfig, body: str, now_iso: str) -> Vec<vienna_core.Job> {
+    let items = std.json.decode<Vec<LeverJob>>(body) catch { _ => return [] }
+    let out: Vec<vienna_core.Job> = []
+    for i in 0..items.len() {
+        let lv = items[i]
+        if !is_vienna_or_austria_location(lv.categories.location) { continue }
+        let .Some(track) = validate_and_classify_title(lv.text) else { continue }
+        let (smin, smax) = extract_salary_bounds("${lv.text} ${lv.descriptionPlain}")
+        let pub_ts: Option<str> = if lv.createdAt > 0 {
+            .Some("${vienna_core.format_day_key(lv.createdAt / vienna_core.DAY_MS)}T00:00:00Z")
+        } else {
+            .None
+        }
+        out.push(vienna_core.Job {
+            id: "job-lever-${board.slug}-${lv.id}",
+            url: lv.hostedUrl.clone(),
+            title: lv.text.trim(),
+            company: board.company.clone(),
+            source_company: board.company.clone(),
+            source: "ats-lever",
+            track,
+            city: .Some(board.city.clone()),
+            location: .Some(lv.categories.location.clone()),
+            tech_stack: extract_tech_stack("${lv.text} ${lv.descriptionPlain}"),
+            lang_req: detect_lang_req(lv.text, lv.descriptionPlain),
+            advertised_salary_min: smin,
+            advertised_salary_max: smax,
+            url_aliases: [lv.hostedUrl.clone()],
+            sources: ["ats-lever"],
+            first_seen_at: .Some(now_iso.clone()),
+            last_seen_at: .Some(now_iso.clone()),
+            published_at: pub_ts,
+            published_at_source: .Some("lever-api"),
+            published_at_confidence: .Some("high"),
+            status: "open",
+            verification_status: "alive",
+            role_signals: .Some(extract_role_signals(lv.text, lv.descriptionPlain)),
+            ..vienna_core.Job {}
+        })
+    }
+    out
+}
+
+pub fn parse_ashby_jobs(board: AtsBoardConfig, body: str, now_iso: str) -> Vec<vienna_core.Job> {
+    let resp = std.json.decode<AshbyResponse>(body) catch { _ => return [] }
+    let out: Vec<vienna_core.Job> = []
+    for i in 0..resp.jobs.len() {
+        let aj = resp.jobs[i]
+        if !is_vienna_or_austria_location(aj.location) { continue }
+        let .Some(track) = validate_and_classify_title(aj.title) else { continue }
+        let (smin, smax) = extract_salary_bounds("${aj.title} ${aj.descriptionPlain}")
+        let pub_ts: Option<str> = if !aj.publishedAt.is_empty() { .Some(aj.publishedAt.clone()) } else { .None }
+        out.push(vienna_core.Job {
+            id: "job-ashby-${board.slug}-${aj.id}",
+            url: aj.jobUrl.clone(),
+            title: aj.title.trim(),
+            company: board.company.clone(),
+            source_company: board.company.clone(),
+            source: "ats-ashby",
+            track,
+            city: .Some(board.city.clone()),
+            location: .Some(aj.location.clone()),
+            remote_mode: if aj.isRemote { "remote" } else { "unknown" },
+            tech_stack: extract_tech_stack("${aj.title} ${aj.descriptionPlain}"),
+            lang_req: detect_lang_req(aj.title, aj.descriptionPlain),
+            advertised_salary_min: smin,
+            advertised_salary_max: smax,
+            url_aliases: [aj.jobUrl.clone()],
+            sources: ["ats-ashby"],
+            first_seen_at: .Some(now_iso.clone()),
+            last_seen_at: .Some(now_iso.clone()),
+            published_at: pub_ts,
+            published_at_source: .Some("ashby-api"),
+            published_at_confidence: .Some("high"),
+            status: "open",
+            verification_status: "alive",
+            role_signals: .Some(extract_role_signals(aj.title, aj.descriptionPlain)),
+            ..vienna_core.Job {}
+        })
+    }
+    out
+}
+
+pub fn parse_smartrecruiters_jobs(board: AtsBoardConfig, body: str, now_iso: str) -> Vec<vienna_core.Job> {
+    let resp = std.json.decode<SrResponse>(body) catch { _ => return [] }
+    let out: Vec<vienna_core.Job> = []
+    for i in 0..resp.content.len() {
+        let sp = resp.content[i]
+        let loc_str = "${sp.location.city} ${sp.location.country}"
+        if !is_vienna_or_austria_location(loc_str) { continue }
+        let .Some(track) = validate_and_classify_title(sp.name) else { continue }
+        let url = "https://jobs.smartrecruiters.com/${board.slug}/${sp.id}"
+        let pub_ts: Option<str> = if !sp.releasedDate.is_empty() { .Some(sp.releasedDate.clone()) } else { .None }
+        out.push(vienna_core.Job {
+            id: "job-sr-${board.slug}-${sp.id}",
+            url: url.clone(),
+            title: sp.name.trim(),
+            company: board.company.clone(),
+            source_company: board.company.clone(),
+            source: "ats-smartrecruiters",
+            track,
+            city: .Some(if !sp.location.city.is_empty() { sp.location.city.clone() } else { board.city.clone() }),
+            location: .Some(loc_str),
+            remote_mode: if sp.location.remote { "remote" } else { "unknown" },
+            tech_stack: extract_tech_stack(sp.name),
+            lang_req: detect_lang_req(sp.name, ""),
+            url_aliases: [url],
+            sources: ["ats-smartrecruiters"],
+            first_seen_at: .Some(now_iso.clone()),
+            last_seen_at: .Some(now_iso.clone()),
+            published_at: pub_ts,
+            published_at_source: .Some("smartrecruiters-api"),
+            published_at_confidence: .Some("high"),
+            status: "open",
+            verification_status: "alive",
+            role_signals: .Some(extract_role_signals(sp.name, "")),
+            ..vienna_core.Job {}
+        })
+    }
+    out
+}
+
+@derive(Eq, Show, Default, std.Json)
+struct PersonioJob {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub office: str = ""
+    pub department: str = ""
+    pub recruiting_category: str = ""
+}
+
+pub fn parse_personio_jobs(board: AtsBoardConfig, body: str, now_iso: str) -> Vec<vienna_core.Job> {
+    let items = std.json.decode<Vec<PersonioJob>>(body) catch { _ => return [] }
+    let out: Vec<vienna_core.Job> = []
+    for i in 0..items.len() {
+        let pj = items[i]
+        let loc_str = if !pj.office.is_empty() { pj.office.clone() } else { board.city.clone() }
+        if !is_vienna_or_austria_location(loc_str) { continue }
+        let .Some(track) = validate_and_classify_title(pj.name) else { continue }
+        let url = "https://${board.slug}.jobs.personio.de/job/${pj.id}"
+        out.push(vienna_core.Job {
+            id: "job-personio-${board.slug}-${pj.id}",
+            url: url.clone(),
+            title: pj.name.trim(),
+            company: board.company.clone(),
+            source_company: board.company.clone(),
+            source: "ats-personio",
+            track,
+            city: .Some(board.city.clone()),
+            location: .Some(loc_str),
+            tech_stack: extract_tech_stack("${pj.name} ${pj.department}"),
+            lang_req: detect_lang_req(pj.name, pj.department),
+            url_aliases: [url],
+            sources: ["ats-personio"],
+            first_seen_at: .Some(now_iso.clone()),
+            last_seen_at: .Some(now_iso.clone()),
+            status: "open",
+            verification_status: "alive",
+            role_signals: .Some(extract_role_signals(pj.name, pj.department)),
+            ..vienna_core.Job {}
+        })
+    }
+    out
+}
+
+pub struct AtsScrapeResult {
+    pub jobs: Vec<vienna_core.Job>
+    pub ok_boards: i64
+    pub failed_boards: i64
+}
+
+pub fn scrape_ats_boards(boards: [AtsBoardConfig], now_iso: str) -> AtsScrapeResult needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = []
+    let active_boards: Vec<AtsBoardConfig> = []
+    for i in 0..boards.len() {
+        let u = ats_board_url(boards[i])
+        if u.is_empty() { continue }
+        let req = http.ClientRequest.get(u)
+            .with_timeout(http.ClientTimeout { total_ms: 12_000 })
+            .with_max_response_bytes(4 * 1024 * 1024)
+        let req2 = req.with_header("User-Agent", "vienna-radar-blood/0.1 (+https://github.com/Konoszaf1/vienna-radar-blood)") catch { _ => http.ClientRequest.get(ats_board_url(boards[i])) }
+        reqs.push(move req2)
+        active_boards.push(boards[i].clone())
+    }
+
+    let replies = http.Client.execute_all(reqs, 8)
+    let all_jobs: Vec<vienna_core.Job> = []
+    let ok_boards: i64 = 0
+    let failed_boards: i64 = 0
+
+    for i in 0..replies.len() {
+        let b = active_boards[i]
+        match replies[i] {
+            .Ok(resp) if resp.is_ok() => {
+                let text = resp.text() catch { _ => "" }
+                if text.is_empty() { failed_boards += 1; continue }
+                ok_boards += 1
+                let parsed: Vec<vienna_core.Job> = if b.provider == "greenhouse" {
+                    parse_greenhouse_jobs(b, text, now_iso)
+                } else if b.provider == "lever" {
+                    parse_lever_jobs(b, text, now_iso)
+                } else if b.provider == "ashby" {
+                    parse_ashby_jobs(b, text, now_iso)
+                } else if b.provider == "smartrecruiters" {
+                    parse_smartrecruiters_jobs(b, text, now_iso)
+                } else if b.provider == "personio" {
+                    parse_personio_jobs(b, text, now_iso)
+                } else {
+                    []
+                }
+                for j in 0..parsed.len() {
+                    all_jobs.push(parsed[j].clone())
+                }
+            }
+            _ => { failed_boards += 1 }
+        }
+    }
+
+    AtsScrapeResult { jobs: all_jobs, ok_boards, failed_boards }
+}

@@ -1,0 +1,265 @@
+/// Career tracks (SDET, AI/LLM, Python & SWE, Platform/SRE) and CV transition bridges.
+namespace vienna_core
+
+pub struct TrackMeta {
+    pub id: str
+    pub label: str
+    pub short_label: str
+    pub description: str
+    pub color: str
+}
+
+pub fn all_tracks() -> Vec<TrackMeta> {
+    [
+        TrackMeta {
+            id: "sdet",
+            label: "SDET / QA",
+            short_label: "SDET",
+            description: "Test automation, quality engineering, and SDET roles",
+            color: "#67e8f9",
+        },
+        TrackMeta {
+            id: "ai-eng",
+            label: "AI / LLM",
+            short_label: "AI",
+            description: "Applied AI, LLM/RAG tooling, AI evaluation, and MLOps engineering",
+            color: "#c4b5fd",
+        },
+        TrackMeta {
+            id: "swe-python",
+            label: "Python & SWE",
+            short_label: "Python SWE",
+            description: "Python, Django/FastAPI, general tooling, backend, and V&V software engineering",
+            color: "#34d399",
+        },
+        TrackMeta {
+            id: "swe-platform",
+            label: "Platform / SRE",
+            short_label: "Platform",
+            description: "Platform engineering, DevEx, internal tooling, Kubernetes, and SRE",
+            color: "#fbbf24",
+        },
+    ]
+}
+
+pub fn is_valid_track_id(id: str) -> bool {
+    id == "sdet" || id == "ai-eng" || id == "swe-python" || id == "swe-platform"
+}
+
+pub fn track_label(id: str) -> str {
+    if id == "ai-eng" { return "AI / LLM" }
+    if id == "swe-python" { return "Python & SWE" }
+    if id == "swe-platform" { return "Platform / SRE" }
+    "SDET / QA"
+}
+
+pub fn track_short_label(id: str) -> str {
+    if id == "ai-eng" { return "AI" }
+    if id == "swe-python" { return "Python SWE" }
+    if id == "swe-platform" { return "Platform" }
+    "SDET"
+}
+
+pub fn track_color(id: str) -> str {
+    if id == "ai-eng" { return "#c4b5fd" }
+    if id == "swe-python" { return "#34d399" }
+    if id == "swe-platform" { return "#fbbf24" }
+    "#67e8f9"
+}
+
+pub fn is_sdet_title(title: str) -> bool {
+    let t = lower_utf8(title)
+    has_any_word_lower(t, [
+        "sdet", "engineer in test", "test automation engineer", "test engineer",
+        "automation engineer", "qa automation engineer", "qa engineer",
+        "quality assurance engineer", "quality engineer", "software test",
+        "software tester", "software-tester", "testingenieur",
+        "test architect", "testarchitekt", "technical qa lead",
+    ]) || has_word_prefix_lower(t, "testautomatisier") || has_word_prefix_lower(t, "test automatisier")
+}
+
+pub fn is_ai_title(title: str) -> bool {
+    let t = lower_utf8(title)
+    has_any_word_lower(t, [
+        "ai engineer", "ai developer", "ai entwickler", "ai software engineer",
+        "applied ai engineer", "generative ai engineer", "genai engineer", "agentic ai engineer",
+        "llm engineer", "llm developer", "rag engineer", "nlp engineer",
+        "mlops", "mlops engineer", "ai platform engineer", "ai infrastructure engineer",
+        "ai evaluation", "llm evaluation", "ai safety", "ai testing",
+        "ki engineer", "ki-engineer", "ki entwickler", "ki-entwickler", "ki developer",
+    ])
+}
+
+pub fn is_platform_title(title: str) -> bool {
+    let t = lower_utf8(title)
+    has_any_word_lower(t, [
+        "platform engineer", "platform software engineer", "platform developer", "platform entwickler",
+        "site reliability engineer", "sre", "developer productivity", "developer experience",
+        "developer tools", "devex", "tooling engineer", "internal tooling engineer",
+        "build engineer", "release engineer", "ci/cd engineer", "quality infrastructure engineer",
+        "test infrastructure engineer", "kubernetes engineer", "kubernetes platform engineer",
+        "devops engineer",
+    ])
+}
+
+pub fn is_python_swe_title(title: str) -> bool {
+    let t = lower_utf8(title)
+    has_any_word_lower(t, [
+        "python engineer", "python developer", "python entwickler", "python software engineer",
+        "python backend engineer", "python automation engineer", "django", "fastapi",
+        "backend engineer", "backend software engineer", "backend developer", "backend entwickler",
+        "java backend engineer", "java software engineer", "java developer",
+        "generalist software engineer", "product software engineer",
+        "verification engineer", "verification and validation engineer",
+        "v&v engineer", "v&v software engineer", "safety-critical software", "safety critical software",
+    ])
+}
+
+/// Classifies a title into a track, or `.None` if it does not match any of the 4 engineering tracks.
+pub fn classify_title_track(title: str) -> Option<str> {
+    if is_sdet_title(title) { return .Some("sdet") }
+    if is_ai_title(title) { return .Some("ai-eng") }
+    if is_platform_title(title) { return .Some("swe-platform") }
+    if is_python_swe_title(title) { return .Some("swe-python") }
+    .None
+}
+
+pub fn resolve_role_track(role: Job) -> str {
+    if is_valid_track_id(role.track) { return role.track.clone() }
+    classify_title_track(role.title) ?? "sdet"
+}
+
+priv fn track_priority(id: str) -> u8 {
+    if id == "ai-eng" { return 0 }
+    if id == "swe-python" { return 1 }
+    if id == "swe-platform" { return 2 }
+    3
+}
+
+pub struct CompanyTracks {
+    pub primary: str
+    pub all: Vec<str>
+}
+
+pub fn resolve_company_tracks(roles: [Job]) -> CompanyTracks {
+    if roles.is_empty() {
+        return CompanyTracks { primary: "sdet", all: ["sdet"] }
+    }
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..roles.len() {
+        let t = resolve_role_track(roles[i])
+        let cur = counts.lookup(t) ?? 0
+        counts.insert(move t, cur + 1)
+    }
+    let keys = counts.keys_view()
+    let all: Vec<str> = []
+    let best = keys[0].clone()
+    let best_count = counts.lookup(best) ?? 0
+    for i in 0..keys.len() {
+        let k = keys[i]
+        all.push(k.clone())
+        let c = counts.lookup(k) ?? 0
+        if c > best_count || (c == best_count && track_priority(k) < track_priority(best)) {
+            best = k.clone()
+            best_count = c
+        }
+    }
+    CompanyTracks { primary: best, all }
+}
+
+priv fn is_cv_known_skill(skill_lower: str) -> bool {
+    skill_lower == "python" || skill_lower == "java" || skill_lower == "playwright"
+        || skill_lower == "selenium" || skill_lower == "junit" || skill_lower == "pytest"
+        || skill_lower == "cucumber" || skill_lower == "bdd" || skill_lower == "kubernetes"
+        || skill_lower == "helm" || skill_lower == "docker" || skill_lower == "ci/cd"
+        || skill_lower == "jenkins" || skill_lower == "github actions" || skill_lower == "django"
+        || skill_lower == "postgresql" || skill_lower == "rest apis" || skill_lower == "microservices"
+        || skill_lower == "grafana" || skill_lower == "k6" || skill_lower == "jmeter"
+        || skill_lower == "rag" || skill_lower == "ragas" || skill_lower == "mcp"
+        || skill_lower == "deepeval" || skill_lower == "llm" || skill_lower == "ai agents"
+        || skill_lower == "c++" || skill_lower == "groovy" || skill_lower == "git"
+        || skill_lower == "jira" || skill_lower == "confluence" || skill_lower == "maven"
+        || skill_lower == "testrail" || skill_lower == "iso 26262" || skill_lower == "en 50128"
+        || skill_lower == "istqb"
+}
+
+pub fn build_transition_bridge(company: CompanyEntry, track: str) -> TransitionBridge {
+    let lower_stack: Set<str> = Set.new()
+    for i in 0..company.tech_stack.len() {
+        let _ = lower_stack.insert(lower_utf8(company.tech_stack[i]))
+    }
+    let titles: Vec<str> = []
+    for i in 0..company.open_roles.len() {
+        titles.push(company.open_roles[i].title.clone())
+    }
+    let title_text = lower_utf8(std.text.join(titles, " "))
+    let transfers: Vec<str> = []
+    let prep: Vec<str> = []
+
+    if track == "ai-eng" {
+        transfers.push("Production RAG QA tooling evaluated with RAGAS & exposed via MCP server (DINAPE)")
+        transfers.push("ISTQB CT-AI certification + DeepEval / metamorphic & adversarial AI evaluation")
+        if lower_stack.contains("python") || has_word_lower(title_text, "python") {
+            transfers.push("Python engineering across DINAPE (Django/RAG) and Bosch (automation tooling)")
+        }
+        if lower_stack.contains("kubernetes") || lower_stack.contains("docker") || has_word_lower(title_text, "mlops") {
+            transfers.push("Kubernetes + Helm + Docker containerized orchestration & CI/CD")
+        }
+        for i in 0..company.tech_stack.len() {
+            if !is_cv_known_skill(lower_utf8(company.tech_stack[i])) && prep.len() < 4 {
+                prep.push(company.tech_stack[i].clone())
+            }
+        }
+        if prep.is_empty() { prep.push("Production LLM latency/cost telemetry & serving patterns") }
+        return TransitionBridge { headline: "Direct AI tooling & evaluation bridge", transfers, prep_focus: prep }
+    }
+
+    if track == "swe-platform" {
+        transfers.push("In-cluster Kubernetes test & service-mocking orchestration + Helm + CI/CD (DINAPE)")
+        transfers.push("Observability & load/security testing with Grafana, k6, JMeter (4 API zero-days found)")
+        transfers.push("Python + Java internal developer tooling (Django traceability app, Atlassian pipelines)")
+        for i in 0..company.tech_stack.len() {
+            if !is_cv_known_skill(lower_utf8(company.tech_stack[i])) && prep.len() < 4 {
+                prep.push(company.tech_stack[i].clone())
+            }
+        }
+        if prep.is_empty() { prep.push("IaC (Terraform) & multi-cluster production incident runbooks") }
+        return TransitionBridge { headline: "Strong SDET → Platform / DevEx bridge", transfers, prep_focus: prep }
+    }
+
+    if track == "swe-python" {
+        transfers.push("Built Django + PostgreSQL traceability web app end-to-end (DINAPE)")
+        transfers.push("Python automation, REST APIs, and data pipelines (Bosch & DINAPE)")
+        if lower_stack.contains("java") || has_word_lower(title_text, "java") {
+            transfers.push("4+ years Java microservices / TDD / JUnit 5 across DINAPE & Hitachi Rail")
+        }
+        if has_any_prefix_lower(title_text, ["verif", "safety", "rail", "auto", "embedded"])
+            || has_word_lower(title_text, "v&v")
+            || lower_stack.contains("en 50128")
+            || lower_stack.contains("iso 26262")
+        {
+            transfers.push("Safety-critical V&V under CENELEC EN 50128 (Hitachi Rail) & ISO 26262 (Bosch)")
+        }
+        for i in 0..company.tech_stack.len() {
+            if !is_cv_known_skill(lower_utf8(company.tech_stack[i])) && prep.len() < 4 {
+                prep.push(company.tech_stack[i].clone())
+            }
+        }
+        if prep.is_empty() { prep.push("Backend system design & production database scaling") }
+        return TransitionBridge { headline: "High-overlap Python / Tooling SWE transition", transfers, prep_focus: prep }
+    }
+
+    for i in 0..company.tech_stack.len() {
+        if !is_cv_known_skill(lower_utf8(company.tech_stack[i])) && prep.len() < 3 {
+            prep.push(company.tech_stack[i].clone())
+        }
+    }
+    TransitionBridge {
+        headline: "Core SDET / Quality Engineering match",
+        transfers: [
+            "4+ yrs full-pyramid SDET ownership (Java, Python, Playwright, Kubernetes, CI/CD)",
+            "ISTQB CTFLv4 + CT-AI, API security testing, and regulated-domain delivery",
+        ],
+        prep_focus: prep,
+    }
+}

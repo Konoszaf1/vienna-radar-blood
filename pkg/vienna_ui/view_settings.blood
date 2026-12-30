@@ -1,0 +1,210 @@
+/// Spring-animated SettingsModal with profile editor, weight presets/sliders, Nominatim lookup, and JSON backup import/export.
+namespace vienna_ui
+
+pub fn draw_settings_modal(s: State, mut v: web.View<Msg>) {
+    v.show("settings-modal", s.settings_open, web.PresenceOptions { class: "vr-modal-overlay" }) { move pres, v =>
+        v.bind(.Opacity, pres.progress)
+        let p = s.draft_profile
+        let w = vienna_core.normalize_eval_weights(p.eval_weights)
+
+        v.el("vienna-dialog", web.Attrs { key: "settings-dialog" }) { v =>
+            v.div(web.Attrs {
+                key: "settings-box",
+                class: "vr-modal-box",
+                role: "dialog",
+                label: "Career profile and preferences",
+                tab: .Skip,
+            }) { v =>
+                v.attr("aria-modal", "true")
+                v.attr("data-testid", "settings-modal")
+                v.bind(.Scale, pres.progress.lerp(0.96, 1.0))
+
+                v.div(web.Attrs { class: "vr-modal-header" }) { v =>
+                    v.h2(web.Attrs { class: "vr-modal-title" }) { v => v.text("Career Profile & Evaluation Weights") }
+                    v.el("button", web.Attrs { key: "settings-close", class: "vr-close-btn", label: "Close settings" }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CloseSettings)
+                        v.html(icon_close())
+                    }
+                }
+
+                // Core targets
+                v.div(web.Attrs { class: "vr-grid-2" }) { v =>
+                    v.div(web.Attrs { class: "vr-field" }) { v =>
+                        v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("German Proficiency") }
+                        v.el("select", web.Attrs { key: "set-german", class: "vr-field-input", label: "German proficiency" }) { v =>
+                            v.value(p.german_level)
+                            v.on(web.CHANGE) { ev => .Some(.DraftGerman(ev.value.clone())) }
+                            let opts = [("none", "None / English only"), ("basic", "Basic (A2–B1)"), ("fluent", "Fluent (B2–C2)")]
+                            for i in 0..opts.len() {
+                                let (ov, ol) = opts[i]
+                                v.el("option", web.Attrs { key: ov }) { v =>
+                                    v.attr("value", ov)
+                                    if ov == p.german_level { v.attr("selected", "selected") }
+                                    v.text(ol)
+                                }
+                            }
+                        }
+                    }
+                    v.div(web.Attrs { class: "vr-field" }) { v =>
+                        v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Max Commute (km)") }
+                        v.el("input", web.Attrs { key: "set-commute", class: "vr-field-input", label: "Maximum commute in km" }) { v =>
+                            v.attr("type", "number")
+                            v.value("${p.max_commute_km}")
+                            v.on(web.INPUT) { ev => .Some(.DraftCommute(ev.value.clone())) }
+                        }
+                    }
+                }
+
+                v.div(web.Attrs { class: "vr-grid-2" }) { v =>
+                    v.div(web.Attrs { class: "vr-field" }) { v =>
+                        v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Salary Floor (k€ / yr)") }
+                        v.el("input", web.Attrs { key: "set-floor", class: "vr-field-input", label: "Salary floor in k€" }) { v =>
+                            v.attr("type", "number")
+                            v.value("${p.salary_floor}")
+                            v.on(web.INPUT) { ev => .Some(.DraftFloor(ev.value.clone())) }
+                        }
+                    }
+                    v.div(web.Attrs { class: "vr-field" }) { v =>
+                        v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Salary Target (k€ / yr)") }
+                        v.el("input", web.Attrs { key: "set-target", class: "vr-field-input", label: "Salary target in k€" }) { v =>
+                            v.attr("type", "number")
+                            v.value("${p.salary_target}")
+                            v.on(web.INPUT) { ev => .Some(.DraftTarget(ev.value.clone())) }
+                        }
+                    }
+                }
+
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Target Skills (comma-separated)") }
+                    v.el("input", web.Attrs { key: "set-skills", class: "vr-field-input", label: "Target skills" }) { v =>
+                        v.attr("type", "text")
+                        v.value(s.draft_skills)
+                        v.on(web.INPUT) { ev => .Some(.DraftSkills(ev.value.clone())) }
+                    }
+                }
+
+                // Home address & Nominatim lookup
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Vienna Home Address (Commute Origin)") }
+                    v.div(web.Attrs { class: "vr-address-row" }) { v =>
+                        v.el("input", web.Attrs { key: "set-address", class: "vr-field-input", label: "Vienna home address" }) { v =>
+                            v.attr("type", "text")
+                            v.value(p.home.address)
+                            v.on(web.INPUT) { ev => .Some(.DraftAddress(ev.value.clone())) }
+                        }
+                        v.el("button", web.Attrs { key: "btn-lookup", class: "vr-lookup-btn", disabled: s.geocode_busy }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.LookupAddress)
+                            v.text(if s.geocode_busy { "Looking up…" } else { "Lookup" })
+                        }
+                    }
+                    if !s.geocode_status.is_empty() {
+                        v.span(web.Attrs { class: "vr-ok-msg" }) { v => v.text(s.geocode_status) }
+                    }
+                    if !s.geocode_error.is_empty() {
+                        v.span(web.Attrs { class: "vr-err-msg" }) { v => v.text(s.geocode_error) }
+                    }
+                    v.span(web.Attrs { class: "vr-kicker" }) { v =>
+                        v.text("Coordinates: ${p.home.lat}, ${p.home.lng}")
+                    }
+                }
+
+                // Weight presets + 6 sliders
+                v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Career Move Weighting Presets") }
+                v.div(web.Attrs { class: "vr-preset-row" }) { v =>
+                    let presets = vienna_core.eval_presets()
+                    for i in 0..presets.len() {
+                        let pr = presets[i]
+                        let active = p.eval_preset == pr.id
+                        let k_pr = "preset-${pr.id}"
+                        v.el("button", web.Attrs {
+                            key: k_pr,
+                            class: if active { "vr-preset-btn vr-preset-btn-active" } else { "vr-preset-btn" },
+                        }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.DraftPreset(pr.id.clone()))
+                            v.text(pr.label)
+                        }
+                    }
+                }
+
+                v.div(web.Attrs { class: "vr-grid-2" }) { v =>
+                    draw_weight_slider(mut v, "companyValue", "Company Value", p.eval_weights.company_value, w.company_value)
+                    draw_weight_slider(mut v, "trajectory", "Trajectory & Leverage", p.eval_weights.trajectory, w.trajectory)
+                    draw_weight_slider(mut v, "cvSynergy", "CV Synergy", p.eval_weights.cv_synergy, w.cv_synergy)
+                    draw_weight_slider(mut v, "compensation", "Compensation", p.eval_weights.compensation, w.compensation)
+                    draw_weight_slider(mut v, "commute", "Commute & Location", p.eval_weights.commute, w.commute)
+                    draw_weight_slider(mut v, "hygiene", "Hygiene & Fit", p.eval_weights.hygiene, w.hygiene)
+                }
+
+                // JSON Backup Export & Import
+                v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Portable JSON Backup (Profile, Shortlist, Reviews & Intel)") }
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.div(web.Attrs { class: "vr-address-row" }) { v =>
+                        v.el("button", web.Attrs { key: "btn-export", class: "vr-sample-btn" }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.ExportBackup)
+                            v.text("Download JSON backup")
+                        }
+                        v.el("button", web.Attrs { key: "btn-import", class: "vr-lookup-btn" }) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.ApplyImportBackup)
+                            v.text("Restore pasted JSON")
+                        }
+                    }
+                    v.el("textarea", web.Attrs { key: "import-json", class: "vr-textarea", label: "Paste JSON backup to restore" }) { v =>
+                        v.attr("rows", "2")
+                        v.attr("placeholder", "Paste exported vienna-radar-backup.json contents here to restore…")
+                        v.value(s.import_text)
+                        v.on(web.INPUT) { ev => .Some(.SetImportText(ev.value.clone())) }
+                    }
+                    if !s.import_status.is_empty() {
+                        v.span(web.Attrs { class: "vr-ok-msg" }) { v => v.text(s.import_status) }
+                    }
+                    if !s.import_error.is_empty() {
+                        v.span(web.Attrs { class: "vr-err-msg" }) { v => v.text(s.import_error) }
+                    }
+                }
+
+                // Footer actions
+                v.div(web.Attrs { class: "vr-modal-actions" }) { v =>
+                    v.el("button", web.Attrs { key: "btn-sample", class: "vr-sample-btn" }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.LoadSampleProfile)
+                        v.text("Load sample profile")
+                    }
+                    v.el("button", web.Attrs { key: "btn-cancel", class: "vr-text-btn" }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CloseSettings)
+                        v.text("Cancel")
+                    }
+                    v.el("button", web.Attrs { key: "btn-save-settings", class: "vr-primary-action" }) { v =>
+                        v.attr("type", "button")
+                        v.attr("data-testid", "save-settings")
+                        v.on_click(.SaveSettings)
+                        v.text("Save profile")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_weight_slider(mut v: web.View<Msg>, field: str, label: str, raw: i64, norm: i64) {
+    let k_sl = "w-${field}"
+    let l_sl = "${label} weight"
+    v.div(web.Attrs { class: "vr-field" }) { v =>
+        v.div(web.Attrs { class: "vr-pillar-top" }) { v =>
+            v.span(web.Attrs { class: "vr-field-label" }) { v => v.text(label) }
+            v.span(web.Attrs { class: "vr-role-est" }) { v => v.text("${norm}%") }
+        }
+        v.el("input", web.Attrs { key: k_sl, class: "vr-slider", label: l_sl }) { v =>
+            v.attr("type", "range")
+            v.attr("min", "0")
+            v.attr("max", "50")
+            v.value("${raw}")
+            v.on(web.INPUT) { ev => .Some(.DraftWeight(field.clone(), ev.value.clone())) }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+/// Top-level Vienna Engineering Radar Blood v4 island entry point.
+namespace vienna_ui
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    // Global keyboard shortcuts (managed cleanly by blood-net.js)
+    v.on_shortcut("focus-search", "/", web.ShortcutOptions { ignore_inputs: true, prevent: true }) { move _ => .FocusSearch }
+    v.on_shortcut("close-overlay", "Escape", web.ShortcutOptions { ignore_inputs: false, prevent: false }) { move _ => .CloseOverlay }
+
+    // Fetch reply subscriptions
+    v.on_fetch("jobs") { move res => .JobsFetched(move res) }
+    v.on_fetch("loc_auto") { move res => .LocationsAutoFetched(move res) }
+    v.on_fetch("loc_manual") { move res => .LocationsManualFetched(move res) }
+    v.on_fetch("rat_auto") { move res => .RatingsAutoFetched(move res) }
+    v.on_fetch("rat_manual") { move res => .RatingsManualFetched(move res) }
+    v.on_fetch("intel_auto") { move res => .IntelAutoFetched(move res) }
+    v.on_fetch("intel_manual") { move res => .IntelManualFetched(move res) }
+    v.on_fetch("history") { move res => .HistoryFetched(move res) }
+    v.on_fetch("archive") { move res => .ArchiveFetched(move res) }
+    v.on_fetch("nom_search") { move res => .NominatimSearchFetched(move res) }
+    v.on_fetch("nom_reverse") { move res => .NominatimReverseFetched(move res) }
+
+    let d = compute_derived(s)
+
+    v.div(web.Attrs { class: "vr-root" }) { v =>
+        // Thin <vienna-bridge> host custom element + hidden inbox input for localStorage/query/clock/map events
+        v.el("vienna-bridge", web.Attrs { key: "host-bridge" }) { v =>
+            v.attr("data-persist-json", s.persist_json)
+            v.attr("data-persist-rev", "${s.persist_rev}")
+            v.attr("data-download-json", s.download_json)
+            v.attr("data-download-rev", "${s.download_rev}")
+        }
+        v.el("input", web.Attrs { key: "vienna-inbox", class: "vr-inbox", tab: .Skip, decorative: true }) { v =>
+            v.attr("type", "text")
+            v.attr("data-vienna-inbox", "1")
+            v.on(web.INPUT) { ev => .Some(.HostSync(ev.value.clone())) }
+        }
+
+        v.main_el(web.Attrs { class: "vr-container" }) { v =>
+            draw_header_and_controls(s, d, mut v)
+
+            if !s.error.is_empty() && s.jobs.is_empty() {
+                v.div(web.Attrs { class: "vr-empty" }) { v =>
+                    v.h2(web.Attrs { class: "vr-empty-title" }) { v => v.text("Unable to load job feed") }
+                    v.p(web.Attrs { class: "vr-empty-sub" }) { v => v.text(s.error) }
+                    v.el("button", web.Attrs { key: "err-retry", class: "vr-primary-action" }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.RefreshAll)
+                        v.text("Retry")
+                    }
+                }
+            } else if s.view == "map" {
+                draw_map_view(s, d, mut v)
+            } else if s.view == "analytics" {
+                draw_analytics_view(s, d, mut v)
+            } else {
+                draw_company_list(s, d, mut v)
+            }
+        }
+
+        // Spring-animated overlays
+        draw_company_drawer(s, d, mut v)
+        draw_settings_modal(s, mut v)
+    }
+}
+
+pub fn part() -> web.Part<State, Msg, Props> {
+    web.Part.from("vienna-radar", init, draw, on).on_mount(on_mount)
+}
+
+pub fn islands(mut b: web.Bundle) {
+    b.add(part())
+}

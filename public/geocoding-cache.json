@@ -1,0 +1,46 @@
+{
+  "leopoldstadt, 1020 wien": {
+    "lat": 48.2006384,
+    "lng": 16.4268953
+  },
+  "meidling, 1120 wien": {
+    "lat": 48.1719649,
+    "lng": 16.3286908
+  },
+  "liesing, 1230 wien": {
+    "lat": 48.1411061,
+    "lng": 16.2939161
+  },
+  "hernals, 1170 wien": {
+    "lat": 48.2352741,
+    "lng": 16.284095
+  },
+  "leopoldstadt, vienna": {
+    "lat": 48.2006384,
+    "lng": 16.4268953
+  },
+  "innere stadt, vienna": {
+    "lat": 48.2100072,
+    "lng": 16.3697034
+  },
+  "wieden, 1040 wien": {
+    "lat": 48.1923144,
+    "lng": 16.3713671
+  },
+  "donaustadt, 1220 wien": {
+    "lat": 48.2143607,
+    "lng": 16.4860715
+  },
+  "mariahilf, 1060 wien": {
+    "lat": 48.1954752,
+    "lng": 16.3470234
+  },
+  "innere stadt, 1010 wien": {
+    "lat": 48.2100072,
+    "lng": 16.3697034
+  },
+  "alsergrund, 1090 wien": {
+    "lat": 48.2218063,
+    "lng": 16.3593063
+  }
+}

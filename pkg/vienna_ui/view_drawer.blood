@@ -1,0 +1,422 @@
+/// Spring-animated CompanyDrawer with Salary (14x Austrian net), Reviews, and Career Move tabs.
+namespace vienna_ui
+
+fn find_company_by_id(xs: [vienna_core.CompanyEntry], id: str) -> Option<vienna_core.CompanyEntry> {
+    for i in 0..xs.len() {
+        if xs[i].id == id { return .Some(xs[i].clone()) }
+    }
+    .None
+}
+
+fn first_char(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let b = t.byte(0u64)
+    let len: u64 = if b < 0x80u8 { 1u64 }
+        else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+        else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+        else { 4u64 }
+    let safe_len = if len <= t.len() { len } else { t.len() }
+    t[0u64..safe_len].clone()
+}
+
+fn company_monogram(name: str) -> str {
+    let parts = name.trim().split(" ")
+    if parts.len() >= 2u64 && !parts[0].is_empty() && !parts[1].is_empty() {
+        let a = first_char(parts[0])
+        let b = first_char(parts[1])
+        "${a}${b}"
+    } else {
+        let t = name.trim()
+        let a = first_char(t)
+        if t.len() > a.len() {
+            let b = first_char(t[a.len()..t.len()])
+            "${a}${b}"
+        } else {
+            a
+        }
+    }
+}
+
+pub fn draw_company_drawer(s: State, d: DerivedView, mut v: web.View<Msg>) {
+    let open = !s.inspected_id.is_empty()
+    let comp_opt: Option<vienna_core.CompanyEntry> = if open { find_company_by_id(d.all_companies, s.inspected_id) } else { Option.None }
+    let show_drawer = comp_opt is .Some(_)
+
+    v.show("company-drawer", show_drawer, web.PresenceOptions { class: "vr-drawer-overlay" }) { move pres, v =>
+        v.bind(.Opacity, pres.progress)
+        let .Some(c) = comp_opt else { return }
+        let sal = d.salaries.lookup(c.id) ?? vienna_core.CompanySalary {}
+        let comm_opt = d.commutes.lookup(c.id)
+        let rev = d.reviews.lookup(c.id) ?? vienna_core.CompanyReviews {}
+        let mr = d.matches.lookup(c.id) ?? vienna_core.CareerMove {}
+        let pip = d.pipeline.lookup(c.id)
+        let p_status = match pip { .Some(p) => p.status.clone(), .None => "none" }
+        let comm_lbl = match comm_opt { .Some(cm) => cm.short_label.clone(), .None => "Location pending" }
+
+        let k_dlg = "drawer-dialog-${c.id}"
+        let l_dlg = "${c.name} company dossier"
+        v.el("vienna-dialog", web.Attrs { key: k_dlg }) { v =>
+            v.div(web.Attrs {
+                key: "drawer-panel",
+                class: "vr-drawer-panel",
+                role: "dialog",
+                label: l_dlg,
+                tab: .Skip,
+            }) { v =>
+                v.attr("aria-modal", "true")
+                v.attr("data-testid", "company-drawer")
+                v.bind(.X(.Px), pres.progress.lerp(40.0, 0.0))
+
+                // Header
+                v.div(web.Attrs { class: "vr-drawer-header" }) { v =>
+                    v.div(web.Attrs { class: "vr-name-line" }) { v =>
+                        v.div(web.Attrs { class: "vr-monogram" }) { v => v.text(company_monogram(c.name)) }
+                        v.div { v =>
+                            v.h2(web.Attrs { class: "vr-drawer-title" }) { v => v.text(c.name) }
+                            v.div(web.Attrs { class: "vr-drawer-sub" }) { v =>
+                                v.text("${c.district} · ${comm_lbl} · ${c.open_roles.len()} open role(s)")
+                            }
+                        }
+                    }
+                    v.el("button", web.Attrs { key: "drawer-close", class: "vr-close-btn", label: "Close company drawer" }) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CloseDrawer)
+                        v.html(icon_close())
+                    }
+                }
+
+                // Tabs
+                v.div(web.Attrs { class: "vr-drawer-tabs", role: "tablist" }) { v =>
+                    let tabs = [("salary", "Salary & 14× Net"), ("reviews", "Reviews & Research"), ("match", "Career Move (${mr.grade} · ${mr.score})")]
+                    for ti in 0..tabs.len() {
+                        let (tid, tlbl) = tabs[ti]
+                        let active = s.inspected_tab == tid
+                        let k_tab = "dtab-${tid}"
+                        v.el("button", web.Attrs {
+                            key: k_tab,
+                            class: if active { "vr-tab-btn vr-tab-active" } else { "vr-tab-btn" },
+                            role: "tab",
+                        }) { v =>
+                            v.attr("type", "button")
+                            v.aria(.Selected(active))
+                            v.on_click(.SetDrawerTab(tid.clone()))
+                            v.text(tlbl)
+                        }
+                    }
+                }
+
+                // Body
+                v.div(web.Attrs { class: "vr-drawer-body" }) { v =>
+                    if s.inspected_tab == "salary" {
+                        draw_drawer_salary_tab(c, sal, s.profile, mut v)
+                    } else if s.inspected_tab == "reviews" {
+                        draw_drawer_reviews_tab(s, c, rev, mut v)
+                    } else {
+                        draw_drawer_match_tab(s, c, mr, p_status, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_drawer_salary_tab(
+    c: vienna_core.CompanyEntry,
+    sal: vienna_core.CompanySalary,
+    profile: vienna_core.Profile,
+    mut v: web.View<Msg>,
+) {
+    let br = sal.best_range ?? vienna_core.SalaryRange {}
+    let fit = vienna_core.evaluate_salary_fit(sal.best_range, profile) ?? vienna_core.SalaryFit {}
+
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.span(web.Attrs { class: "vr-kicker" }) { v => v.text("${br.label} · ${fit.label}") }
+        v.div(web.Attrs { class: "vr-hero-val" }) { v =>
+            v.text("€${br.min}k – €${br.max}k (est €${br.target}k)")
+        }
+        v.span(web.Attrs { class: "vr-kicker" }) { v =>
+            v.text("Your floor €${profile.salary_floor}k · target €${profile.salary_target}k")
+        }
+    }
+
+    if br.net_estimate is .Some(net) {
+        v.div { v =>
+            v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("2026 Austrian 14-Payment Net Breakdown") }
+            v.div(web.Attrs { class: "vr-net-grid" }) { v =>
+                v.div(web.Attrs { class: "vr-metric-tile" }) { v =>
+                    v.span(web.Attrs { class: "vr-metric-label" }) { v => v.text("Annual Net") }
+                    v.span(web.Attrs { class: "vr-metric-val vr-metric-val-accent" }) { v => v.text(vienna_core.format_eur(net.annual_net)) }
+                }
+                v.div(web.Attrs { class: "vr-metric-tile" }) { v =>
+                    v.span(web.Attrs { class: "vr-metric-label" }) { v => v.text("Regular Monthly Net") }
+                    v.span(web.Attrs { class: "vr-metric-val" }) { v => v.text(vienna_core.format_eur(net.regular_month_net)) }
+                }
+                v.div(web.Attrs { class: "vr-metric-tile" }) { v =>
+                    v.span(web.Attrs { class: "vr-metric-label" }) { v => v.text("13th / 14th Bonus Net") }
+                    v.span(web.Attrs { class: "vr-metric-val" }) { v => v.text(vienna_core.format_eur(net.sonderzahlung_net)) }
+                }
+                v.div(web.Attrs { class: "vr-metric-tile" }) { v =>
+                    v.span(web.Attrs { class: "vr-metric-label" }) { v => v.text("Effective Tax + SV") }
+                    v.span(web.Attrs { class: "vr-metric-val" }) { v => v.text("${net.effective_deduction_pct}%") }
+                }
+            }
+        }
+    }
+
+    if !br.factors.is_empty() {
+        v.div { v =>
+            v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Estimation Factors") }
+            for i in 0..br.factors.len() {
+                let f = br.factors[i]
+                let sign = if f.delta_target >= 0.0 { "+" } else { "" }
+                v.div(web.Attrs { class: "vr-factor-row" }) { v =>
+                    v.span { v => v.text(f.label) }
+                    v.span(web.Attrs { class: "vr-role-est" }) { v => v.text("${sign}${vienna_core.format_f64_1(f.delta_target)}k") }
+                }
+            }
+        }
+    }
+
+    v.div { v =>
+        v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Open Roles (${c.open_roles.len()})") }
+        for i in 0..c.open_roles.len() {
+            let jb = c.open_roles[i]
+            let href = if vienna_core.is_http_url(jb.url) { jb.url.clone() } else { "#" }
+            let k_dr = "drole-${jb.id}-${i}"
+            v.el("a", web.Attrs { key: k_dr, class: "vr-role-row" }) { v =>
+                v.attr("href", href)
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener noreferrer")
+                v.span(web.Attrs { class: "vr-role-title" }) { v => v.text(jb.title) }
+                v.span(web.Attrs { class: "vr-role-right" }) { v =>
+                    v.span(web.Attrs { class: "vr-role-meta" }) { v => v.text(jb.source) }
+                    v.html(icon_external())
+                }
+            }
+        }
+    }
+}
+
+fn draw_drawer_reviews_tab(
+    s: State,
+    _c: vienna_core.CompanyEntry,
+    rev: vienna_core.CompanyReviews,
+    mut v: web.View<Msg>,
+) {
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.span(web.Attrs { class: "vr-kicker" }) { v => v.text("Employer Reputation · ${rev.confidence}") }
+        v.div(web.Attrs { class: "vr-hero-val" }) { v =>
+            match rev.composite {
+                .Some(rv) => v.text("★ ${vienna_core.format_f64_1(rv)} / 5.0 · ${rev.tier_label}")
+                .None => v.text("No verified score yet")
+            }
+        }
+        v.div(web.Attrs { class: "vr-research-links" }) { v =>
+            let links = [
+                ("kununu", "Kununu AT", rev.links.kununu_search.clone()),
+                ("glassdoor", "Glassdoor AT", rev.links.glassdoor_search.clone()),
+                ("levels", "Levels.fyi", rev.links.levels_search.clone()),
+            ]
+            for i in 0..links.len() {
+                let (lid, llbl, lurl) = links[i]
+                if lurl.is_empty() { continue }
+                let k_rl = "rlink-${lid}"
+                v.el("a", web.Attrs { key: k_rl, class: "vr-research-link" }) { v =>
+                    v.attr("href", lurl)
+                    v.attr("target", "_blank")
+                    v.attr("rel", "noopener noreferrer")
+                    v.text(llbl)
+                    v.html(icon_external())
+                }
+            }
+        }
+    }
+
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Personal Research Log (Saved Locally)") }
+        v.div(web.Attrs { class: "vr-grid-3" }) { v =>
+            v.div(web.Attrs { class: "vr-field" }) { v =>
+                v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Kununu (1–5)") }
+                v.el("input", web.Attrs { key: "rev-kununu", class: "vr-field-input", label: "Kununu score" }) { v =>
+                    v.attr("type", "number")
+                    v.attr("step", "0.1")
+                    v.attr("placeholder", "e.g. 4.3")
+                    v.value(s.rev_kununu)
+                    v.on(web.INPUT) { ev => .Some(.SetRevKununu(ev.value.clone())) }
+                }
+            }
+            v.div(web.Attrs { class: "vr-field" }) { v =>
+                v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Glassdoor (1–5)") }
+                v.el("input", web.Attrs { key: "rev-gd", class: "vr-field-input", label: "Glassdoor score" }) { v =>
+                    v.attr("type", "number")
+                    v.attr("step", "0.1")
+                    v.attr("placeholder", "e.g. 4.1")
+                    v.value(s.rev_glassdoor)
+                    v.on(web.INPUT) { ev => .Some(.SetRevGlassdoor(ev.value.clone())) }
+                }
+            }
+            v.div(web.Attrs { class: "vr-field" }) { v =>
+                v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Reported Salary (k€)") }
+                v.el("input", web.Attrs { key: "rev-sal", class: "vr-field-input", label: "Reported salary in k€" }) { v =>
+                    v.attr("type", "number")
+                    v.attr("placeholder", "e.g. 82")
+                    v.value(s.rev_salary)
+                    v.on(web.INPUT) { ev => .Some(.SetRevSalary(ev.value.clone())) }
+                }
+            }
+        }
+        v.div(web.Attrs { class: "vr-field" }) { v =>
+            v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Interview & culture notes") }
+            v.el("textarea", web.Attrs { key: "rev-notes", class: "vr-textarea", label: "Interview and culture notes" }) { v =>
+                v.attr("rows", "3")
+                v.attr("placeholder", "Team dynamics, tech interview format, remote policy…")
+                v.value(s.rev_notes)
+                v.on(web.INPUT) { ev => .Some(.SetRevNotes(ev.value.clone())) }
+            }
+        }
+        v.div(web.Attrs { class: "vr-modal-actions" }) { v =>
+            if s.rev_saved {
+                v.span(web.Attrs { class: "vr-ok-msg" }) { v => v.text("Saved to localStorage") }
+            }
+            v.el("button", web.Attrs { key: "save-rev", class: "vr-primary-action" }) { v =>
+                v.attr("type", "button")
+                v.on_click(.SaveReview)
+                v.text("Save research notes")
+            }
+        }
+    }
+}
+
+fn draw_drawer_match_tab(
+    s: State,
+    c: vienna_core.CompanyEntry,
+    mr: vienna_core.CareerMove,
+    p_status: str,
+    mut v: web.View<Msg>,
+) {
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.span(web.Attrs { class: "vr-kicker" }) { v => v.text("Career Move Verdict · ${mr.company_value.archetype_label}") }
+        v.div(web.Attrs { class: "vr-hero-val" }) { v => v.text("Tier ${mr.grade} · ${mr.score} / 100") }
+        v.span(web.Attrs { class: "vr-kicker" }) { v => v.text(mr.verdict) }
+    }
+
+    if !mr.caps_applied.is_empty() {
+        v.div(web.Attrs { class: "vr-cap-alert" }) { v =>
+            v.text("Caps applied: ${std.text.join(mr.caps_applied, " · ")}")
+        }
+    }
+
+    // Pipeline status selector
+    v.div { v =>
+        v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Pipeline Status") }
+        v.div(web.Attrs { class: "vr-status-group" }) { v =>
+            let choices = [("saved", "Saved"), ("applied", "Applied"), ("interview", "Interview"), ("dismissed", "Dismissed"), ("clear", "Clear")]
+            for i in 0..choices.len() {
+                let (st_val, st_lbl) = choices[i]
+                let active = p_status == st_val
+                let k_pip = "pip-${st_val}"
+                v.el("button", web.Attrs {
+                    key: k_pip,
+                    class: if active { "vr-status-choice vr-status-choice-active" } else { "vr-status-choice" },
+                }) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.SetPipelineStatus(c.id.clone(), st_val.clone()))
+                    v.text(st_lbl)
+                }
+            }
+        }
+    }
+
+    // 6-pillar breakdown
+    v.div { v =>
+        v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("6-Pillar Breakdown") }
+        for i in 0..mr.breakdown.len() {
+            let p = mr.breakdown[i]
+            let clamped = if p.pct < 0 { 0 } else if p.pct > 100 { 100 } else { p.pct }
+            v.div(web.Attrs { class: "vr-pillar-row" }) { v =>
+                v.div(web.Attrs { class: "vr-pillar-top" }) { v =>
+                    v.span { v => v.text(p.label) }
+                    v.span(web.Attrs { class: "vr-role-est" }) { v => v.text("${p.earned} / ${p.max}") }
+                }
+                v.div(web.Attrs { class: "vr-pillar-bar" }) { v =>
+                    v.div(web.Attrs { class: "vr-pillar-fill" }) { v => v.attr("style", "width:${clamped}%") }
+                }
+                v.div(web.Attrs { class: "vr-pillar-detail" }) { v => v.text(p.detail) }
+            }
+        }
+    }
+
+    // Transition bridge
+    let bridge = mr.transition_bridge
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text(bridge.headline) }
+        if !bridge.transfers.is_empty() {
+            v.span(web.Attrs { class: "vr-kicker" }) { v => v.text("Transfers: ${std.text.join(bridge.transfers, " · ")}") }
+        }
+        if !bridge.prep_focus.is_empty() {
+            v.span(web.Attrs { class: "vr-kicker" }) { v => v.text("Prep focus: ${std.text.join(bridge.prep_focus, ", ")}") }
+        }
+    }
+
+    // Company intel override editor
+    v.div(web.Attrs { class: "vr-hero-card" }) { v =>
+        v.div(web.Attrs { class: "vr-pillar-top" }) { v =>
+            v.h3(web.Attrs { class: "vr-section-h" }) { v => v.text("Company Value Intel (${mr.company_value.score}/100)") }
+            v.el("button", web.Attrs { key: "toggle-intel", class: "vr-text-btn" }) { v =>
+                v.attr("type", "button")
+                v.on_click(.ToggleIntelEdit)
+                v.text(if s.intel_editing { "Cancel" } else { "Override intel" })
+            }
+        }
+        if s.intel_editing {
+            v.div(web.Attrs { class: "vr-grid-2" }) { v =>
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Comp tier (1–5)") }
+                    v.el("input", web.Attrs { key: "int-comp", class: "vr-field-input", label: "Comp tier" }) { v =>
+                        v.attr("type", "number")
+                        v.value("${s.intel_comp}")
+                        v.on(web.INPUT) { ev => .Some(.SetIntelComp(ev.value.clone())) }
+                    }
+                }
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Brand signal (1–5)") }
+                    v.el("input", web.Attrs { key: "int-brand", class: "vr-field-input", label: "Brand signal" }) { v =>
+                        v.attr("type", "number")
+                        v.value("${s.intel_brand}")
+                        v.on(web.INPUT) { ev => .Some(.SetIntelBrand(ev.value.clone())) }
+                    }
+                }
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("SWE/AI mobility (1–5)") }
+                    v.el("input", web.Attrs { key: "int-mob", class: "vr-field-input", label: "SWE/AI mobility" }) { v =>
+                        v.attr("type", "number")
+                        v.value("${s.intel_mobility}")
+                        v.on(web.INPUT) { ev => .Some(.SetIntelMobility(ev.value.clone())) }
+                    }
+                }
+                v.div(web.Attrs { class: "vr-field" }) { v =>
+                    v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Engineering bar (1–5)") }
+                    v.el("input", web.Attrs { key: "int-eng", class: "vr-field-input", label: "Engineering bar" }) { v =>
+                        v.attr("type", "number")
+                        v.value("${s.intel_eng}")
+                        v.on(web.INPUT) { ev => .Some(.SetIntelEng(ev.value.clone())) }
+                    }
+                }
+            }
+            v.div(web.Attrs { class: "vr-field" }) { v =>
+                v.label(web.Attrs { class: "vr-field-label" }) { v => v.text("Summary note") }
+                v.el("input", web.Attrs { key: "int-sum", class: "vr-field-input", label: "Intel summary" }) { v =>
+                    v.attr("type", "text")
+                    v.value(s.intel_summary)
+                    v.on(web.INPUT) { ev => .Some(.SetIntelSummary(ev.value.clone())) }
+                }
+            }
+            v.el("button", web.Attrs { key: "save-intel", class: "vr-primary-action" }) { v =>
+                v.attr("type", "button")
+                v.on_click(.SaveIntel)
+                v.text("Save intel override")
+            }
+        }
+    }
+}

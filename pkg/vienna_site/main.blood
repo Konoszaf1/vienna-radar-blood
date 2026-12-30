@@ -1,0 +1,116 @@
+/// Static site generator for Vienna Engineering Radar on GitHub Pages.
+/// Bundles CSS layers, vendored Leaflet + MarkerCluster, host bridge scripts,
+/// zero-import Blood WASM island, and build-time SSR pre-rendered public/jobs.json.
+namespace vienna_site
+
+priv fn read_optional_file(path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return "" }
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0 { args[0].clone() } else { "dist" }
+    let base_path = std.sys.Env.var("VIENNA_BASE_PATH") ?? "/vienna-radar-blood"
+
+    let site = web_build.Site.new(out_dir)
+    site.origin = "https://konoszaf1.github.io"
+    site.base_path = base_path.clone()
+    site.public_dir = "public"
+    site.tap_file = "web/js/blood/blood-tap.min.js"
+    site.runtime_file = "web/js/blood/blood-boot.min.js"
+
+    let wasm_path = if std.sys.Fs.exists("target/vienna_radar.opt.wasm")? {
+        "target/vienna_radar.opt.wasm"
+    } else {
+        "target/vienna_radar.wasm"
+    }
+    let wasm_url = site.add_asset("vienna_radar.wasm", wasm_path)?
+
+    // CSS bundles (Operate dark-zinc @layer CSS + vendored Leaflet/MarkerCluster CSS)
+    let app_css_url = site.add_css_bundle("app.css", [
+        "web/styles/tokens.css",
+        "web/styles/app.css",
+        "web/styles/components.css",
+        "web/styles/views.css",
+    ])?
+    let leaflet_css_url = site.add_css_bundle("leaflet.css", [
+        "web/js/vendor/leaflet.css",
+        "web/js/vendor/MarkerCluster.css",
+        "web/js/vendor/MarkerCluster.Default.css",
+    ])?
+
+    // Vendored Leaflet + thin host bridge + <vienna-map> Web Component
+    let leaflet_js_url = site.add_asset("leaflet.js", "web/js/vendor/leaflet.js")?
+    let cluster_js_url = site.add_asset("leaflet.markercluster.js", "web/js/vendor/leaflet.markercluster.js")?
+    let bridge_js_url = site.add_asset("vienna-bridge.js", "web/js/vienna-bridge.js")?
+    let map_el_js_url = site.add_asset("vienna-map-el.js", "web/js/vienna-map-el.js")?
+
+    let build_ts_ms = std.sys.Clock.wall().ns / 1_000_000
+
+    // Build-time SSR pre-rendering from public/ seed feeds (zero loading spinner on first paint)
+    let props = vienna_ui.Props {
+        base_path: base_path.clone(),
+        build_ts_ms,
+        initial_jobs_json: read_optional_file("public/jobs.json"),
+        initial_locations_json: read_optional_file("public/company-locations.json"),
+        initial_locations_manual_json: read_optional_file("public/company-locations-manual.json"),
+        initial_ratings_json: read_optional_file("public/company-ratings.json"),
+        initial_ratings_manual_json: read_optional_file("public/company-ratings-manual.json"),
+        initial_intel_auto_json: read_optional_file("public/company-intel-auto.json"),
+        initial_intel_manual_json: read_optional_file("public/company-intel-manual.json"),
+        initial_history_json: read_optional_file("public/job-history.json"),
+    }
+
+    let more_tags: Vec<web.Tag> = [
+        web.Tag.link("stylesheet", leaflet_css_url),
+        web.Tag.link("preconnect", "https://fonts.googleapis.com"),
+        web.Tag.link("preconnect", "https://fonts.gstatic.com").attr("crossorigin", ""),
+        web.Tag.link("stylesheet", "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Mono:wght@400;500&display=swap"),
+        web.Tag.script(leaflet_js_url, false).attr("defer", ""),
+        web.Tag.script(cluster_js_url, false).attr("defer", ""),
+        web.Tag.script(bridge_js_url, true),
+        web.Tag.script(map_el_js_url, true),
+    ]
+
+    let head = web.Head {
+        title: vienna_core.APP_NAME,
+        description: "Vienna SET/SDET, AI, Python, and Platform engineering job tracker built end-to-end in Blood and WebAssembly.",
+        canonical: site.canonical("/"),
+        icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23111114'/><circle cx='16' cy='16' r='8' fill='none' stroke='%23818cf8' stroke-width='2.2'/><circle cx='16' cy='16' r='2.5' fill='%23818cf8'/></svg>",
+        theme_color: "#09090b",
+        styles: app_css_url,
+        layers: "tokens, layout, components, views",
+        more: move more_tags,
+    }
+
+    let html = web.page(head) { v =>
+        v.island(
+            vienna_ui.part().with(props.clone()),
+            web.IslandOptions {
+                key: "app",
+                src: wasm_url,
+                build_id: "1",
+                boot: .Eager,
+            },
+        )
+    }
+
+    site.add_html("/", move html)
+    site.add_raw(".nojekyll", "")
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("vienna_site build failed: ${e}")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

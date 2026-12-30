@@ -1,0 +1,218 @@
+/// Job title validation, Vienna/Austria location filtering, tech-stack extraction,
+/// language requirement detection, salary text parsing, and JD role-signal extraction.
+namespace vienna_pipeline
+
+pub fn is_excluded_title(title: str) -> bool {
+    let t = vienna_core.lower_utf8(title)
+    vienna_core.has_any_word_lower(t, [
+        "pharma", "gmp", "gdp", "clinical", "laboratory", "labor", "food", "lebensmittel",
+        "manufacturing", "produktion", "mechanical", "maschinenbau", "hardware",
+        "php", "wordpress", "drupal", "sap", "abap", "salesforce", "servicenow", "sharepoint",
+        "c#", ".net", "dotnet", "frontend only", "ios developer", "android developer",
+        "helpdesk", "1st level", "2nd level", "it support", "system administrator",
+        "network administrator", "windows administrator", "account executive", "sales",
+        "recruiter", "talent acquisition", "scrum master", "product owner", "project manager",
+    ])
+}
+
+/// Validates and classifies a job title into one of the 4 Vienna engineering tracks.
+pub fn validate_and_classify_title(title: str) -> Option<str> {
+    if title.trim().is_empty() || is_excluded_title(title) { return .None }
+    vienna_core.classify_title_track(title)
+}
+
+pub fn is_vienna_or_austria_location(loc: str) -> bool {
+    let l = vienna_core.lower_utf8(loc)
+    vienna_core.has_any_word_lower(l, [
+        "vienna", "wien", "austria", "österreich", "osterreich", "at", "emea remote",
+        "remote - austria", "remote austria", "remote, austria", "europe",
+    ]) || l.contains("vienna") || l.contains("wien") || l.contains("austria") || l.contains("österreich")
+}
+
+pub fn extract_tech_stack(text: str) -> Vec<str> {
+    let lo = vienna_core.lower_utf8(text)
+    let found: Vec<str> = []
+    let pairs: [(str, str); 30] = [
+        ("python", "Python"),
+        ("java", "Java"),
+        ("typescript", "TypeScript"),
+        ("javascript", "JavaScript"),
+        ("playwright", "Playwright"),
+        ("cypress", "Cypress"),
+        ("selenium", "Selenium"),
+        ("pytest", "Pytest"),
+        ("junit", "JUnit"),
+        ("kubernetes", "Kubernetes"),
+        ("k8s", "Kubernetes"),
+        ("helm", "Helm"),
+        ("docker", "Docker"),
+        ("terraform", "Terraform"),
+        ("aws", "AWS"),
+        ("gcp", "GCP"),
+        ("azure", "Azure"),
+        ("ci/cd", "CI/CD"),
+        ("github actions", "GitHub Actions"),
+        ("gitlab ci", "GitLab CI"),
+        ("jenkins", "Jenkins"),
+        ("django", "Django"),
+        ("fastapi", "FastAPI"),
+        ("postgresql", "PostgreSQL"),
+        ("grafana", "Grafana"),
+        ("prometheus", "Prometheus"),
+        ("opentelemetry", "OpenTelemetry"),
+        ("llm", "LLM"),
+        ("rag", "RAG"),
+        ("pytorch", "PyTorch"),
+    ]
+    for i in 0..30u64 {
+        let (needle, label) = pairs[i]
+        if vienna_core.has_word_lower(lo, needle) {
+            found.push(label.clone())
+        }
+    }
+    vienna_core.canonicalize_tech_stack(found)
+}
+
+pub fn detect_lang_req(title: str, body: str) -> str {
+    let lo = vienna_core.lower_utf8("${title} ${body}")
+    if vienna_core.has_any_word_lower(lo, [
+        "fließend deutsch", "fliessend deutsch", "sehr gute deutschkenntnisse",
+        "fluent german", "german c1", "german c2", "deutsch c1", "verhandlungssicher deutsch",
+        "ausgezeichnete deutschkenntnisse",
+    ]) {
+        return "de-fluent"
+    }
+    if vienna_core.has_any_word_lower(lo, [
+        "german is a plus", "german optional", "basic german", "deutsch von vorteil",
+        "no german required", "german not required", "b1 german", "german b1",
+    ]) {
+        return "de-basic"
+    }
+    if vienna_core.has_any_word_lower(lo, [
+        "english-speaking", "english speaking", "working language is english",
+        "fluent english", "international team", "english only",
+    ]) {
+        return "en"
+    }
+    "unknown"
+}
+
+/// Extracts annual EUR salary floor/ceiling (e.g. `€ 65.000`, `EUR 70,000 - 85,000`, `72k`) from text.
+pub fn extract_salary_bounds(text: str) -> (Option<f64>, Option<f64>) {
+    let n = text.len()
+    let vals: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b >= '1' && b <= '9' {
+            // Read digit sequence allowing single '.' or ',' thousands separator (e.g. 65.000 or 70,000)
+            let j = i
+            let digits = std.bytes.Bytes.new()
+            while j < n {
+                let c = text.byte(j)
+                if c >= '0' && c <= '9' {
+                    digits.push_byte(c)
+                    j += 1
+                } else if (c == '.' || c == ',') && j + 3 < n
+                    && text.byte(j + 1) >= '0' && text.byte(j + 1) <= '9'
+                    && text.byte(j + 2) >= '0' && text.byte(j + 2) <= '9'
+                    && text.byte(j + 3) >= '0' && text.byte(j + 3) <= '9'
+                {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let raw_num = std.text.from_utf8_lossy(digits.view_of())
+            let num = std.num.parse_u64(raw_num) ?? 0
+            // Annual EUR range 30,000..220,000
+            if num >= 30_000 && num <= 220_000 {
+                // Check nearby context (within 24 bytes before/after) for EUR / € / brutt / jahr / annual / salary
+                let ctx_start = if i > 24 { i - 24 } else { 0 }
+                let ctx_end = if j + 24 < n { j + 24 } else { n }
+                let ctx = vienna_core.lower_utf8(text[ctx_start..ctx_end])
+                if ctx.contains("€") || ctx.contains("eur") || ctx.contains("brutto")
+                    || ctx.contains("jahr") || ctx.contains("annual") || ctx.contains("salary")
+                    || ctx.contains("gehalt") || ctx.contains("gross")
+                {
+                    vals.push(num.to_f64())
+                }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if vals.is_empty() { return (.None, .None) }
+    let lo = vals[0]
+    let hi = vals[0]
+    for k in 1..vals.len() {
+        if vals[k] < lo { lo = vals[k] }
+        if vals[k] > hi { hi = vals[k] }
+    }
+    if hi > lo && (hi - lo) <= 60_000.0 {
+        (.Some(lo), .Some(hi))
+    } else {
+        (.Some(lo), .None)
+    }
+}
+
+pub fn extract_role_signals(title: str, body: str) -> vienna_core.RoleSignals {
+    let lo = vienna_core.lower_utf8("${title} ${body}")
+    let own: Vec<str> = []
+    let ai: Vec<str> = []
+    let code: Vec<str> = []
+    let flags: Vec<str> = []
+
+    if vienna_core.has_any_word_lower(lo, ["architecture", "architect", "design systems", "own end-to-end", "technical lead"]) {
+        own.push("system-ownership")
+    }
+    if vienna_core.has_any_word_lower(lo, ["ci/cd", "infrastructure", "platform", "observability", "reliability"]) {
+        own.push("infra-ownership")
+    }
+    if vienna_core.has_any_word_lower(lo, ["llm", "rag", "agentic", "ai agents", "langchain", "langgraph", "mcp"]) {
+        ai.push("llm-rag")
+    }
+    if vienna_core.has_any_word_lower(lo, ["evaluation", "evals", "ragas", "deepeval", "mlops", "fine-tuning"]) {
+        ai.push("ai-eval-mlops")
+    }
+    if vienna_core.has_any_word_lower(lo, ["python", "java", "go", "rust", "typescript"]) {
+        code.push("production-code")
+    }
+    if vienna_core.has_any_word_lower(lo, ["microservices", "distributed", "kubernetes", "postgresql", "rest api"]) {
+        code.push("backend-systems")
+    }
+    if vienna_core.has_any_word_lower(lo, ["überlassung", "arbeitskräfteüberlassung", "kundenprojekt", "beim kunden"]) {
+        flags.push("client-agency")
+    }
+    if vienna_core.has_any_word_lower(lo, ["manual testing only", "only manual", "nur manuell"]) {
+        flags.push("manual-only")
+    }
+
+    let work_mode = if vienna_core.has_any_word_lower(lo, ["fully remote", "100% remote", "remote-first"]) {
+        "remote"
+    } else if vienna_core.has_any_word_lower(lo, ["hybrid", "home office", "homeoffice"]) {
+        "hybrid"
+    } else {
+        "unknown"
+    }
+
+    vienna_core.RoleSignals { ownership: own, ai_depth: ai, coding_depth: code, red_flags: flags, work_mode }
+}
+
+pub fn strip_html_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '<' {
+            in_tag = true
+            out.push_byte(' ')
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    vienna_core.collapse_spaces(std.text.from_utf8_lossy(out.view_of()))
+}

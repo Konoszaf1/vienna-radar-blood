@@ -1,0 +1,234 @@
+/// Pure UTF-8 text helpers: German umlaut-aware lowercasing, word-boundary matching,
+/// URL percent-encoding, and number formatting. Zero regex bloat in WASM.
+namespace vienna_core
+
+pub fn lower_utf8(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            i += 1
+        } else if b == 0xC3u8 && i + 1 < n {
+            let b2 = s.byte(i + 1)
+            // Latin-1 Supplement uppercase: À(0x80)..Ö(0x96), Ø(0x98)..Þ(0x9E) -> +0x20
+            if (b2 >= 0x80u8 && b2 <= 0x96u8) || (b2 >= 0x98u8 && b2 <= 0x9Eu8) {
+                out.push_byte(0xC3u8)
+                out.push_byte(b2 + 0x20u8)
+                i += 2
+            } else {
+                out.push_byte(b)
+                out.push_byte(b2)
+                i += 2
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 0x80u8
+}
+
+/// Checks if `hay_lower` (already lowercased) contains `needle` (already lowercased)
+/// on word boundaries (non-word character or string start/end at both edges).
+pub fn has_word_lower(hay_lower: str, needle: str) -> bool {
+    if needle.is_empty() || hay_lower.len() < needle.len() { return false }
+    let n = hay_lower.len()
+    let m = needle.len()
+    let pos: u64 = 0
+    while pos + m <= n {
+        let at = hay_lower.find_from(needle, pos) ?? n
+        if at >= n { return false }
+        let left_ok = at == 0 || !is_word_byte(hay_lower.byte(at - 1))
+        let end = at + m
+        let right_ok = end == n || !is_word_byte(hay_lower.byte(end))
+        if left_ok && right_ok { return true }
+        pos = at + 1
+    }
+    false
+}
+
+/// Prefix word match: left boundary must be non-word, right edge may continue (e.g. `automatisier*`).
+pub fn has_word_prefix_lower(hay_lower: str, prefix: str) -> bool {
+    if prefix.is_empty() || hay_lower.len() < prefix.len() { return false }
+    let n = hay_lower.len()
+    let m = prefix.len()
+    let pos: u64 = 0
+    while pos + m <= n {
+        let at = hay_lower.find_from(prefix, pos) ?? n
+        if at >= n { return false }
+        let left_ok = at == 0 || !is_word_byte(hay_lower.byte(at - 1))
+        if left_ok { return true }
+        pos = at + 1
+    }
+    false
+}
+
+pub fn has_any_word_lower(hay_lower: str, words: [str]) -> bool {
+    for i in 0..words.len() {
+        if has_word_lower(hay_lower, words[i]) { return true }
+    }
+    false
+}
+
+pub fn has_any_prefix_lower(hay_lower: str, prefixes: [str]) -> bool {
+    for i in 0..prefixes.len() {
+        if has_word_prefix_lower(hay_lower, prefixes[i]) { return true }
+    }
+    false
+}
+
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    lower_utf8(hay).contains(lower_utf8(needle))
+}
+
+pub fn collapse_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_sp = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_sp {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let res = std.text.from_utf8_lossy(out.view_of())
+    res.trim()
+}
+
+pub fn percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_http_url(raw: str) -> bool {
+    let s = raw.trim()
+    let lo = lower_utf8(s)
+    lo.starts_with("https://") || lo.starts_with("http://")
+}
+
+pub fn sanitize_https_origin(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() < 10 { return .None }
+    let lo = lower_utf8(s)
+    if !lo.starts_with("https://") { return .None }
+    let end = s.find_from("/", 8) ?? s.len()
+    let host = s[8..end]
+    if host.is_empty() { return .None }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == ':'
+        if !ok { return .None }
+    }
+    .Some(s[0..end].clone())
+}
+
+pub fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let la = lower_utf8(a)
+    let lb = lower_utf8(b)
+    let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0..n {
+        let ba = la.byte(i)
+        let bb = lb.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if la.len() < lb.len() { return .Less }
+    if la.len() > lb.len() { return .Greater }
+    .Equal
+}
+
+pub fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+pub fn format_eur(amount: i64) -> str {
+    let neg = amount < 0
+    let abs_v = if neg { -amount } else { amount }
+    let digits = "${abs_v}"
+    let n = digits.len()
+    let out = std.bytes.Bytes.with_capacity(n + 6)
+    if neg { out.push_byte('-') }
+    out.push_str("€")
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn format_f64_1(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let tenths = std.f64.round(ax * 10.0).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let count: u64 = 0
+    let cut_at: u64 = s.len()
+    let prev_pos: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            if count == max_chars {
+                cut_at = prev_pos
+                break
+            }
+            prev_pos = i
+            count += 1
+        }
+        i += 1
+    }
+    if cut_at >= s.len() { return s.clone() }
+    "${s[0..cut_at]}…"
+}

@@ -1,0 +1,458 @@
+/// 2026 Austrian IT-KV 14-payment salary model, Austrian progressive income tax + SV net estimator,
+/// and 4-tier evidence-ranked Vienna salary estimation engine.
+namespace vienna_core
+
+pub const IT_KV_ST1_ENTRY: f64 = 45.7
+pub const IT_KV_ST1_REGULAR: f64 = 55.4
+pub const IT_KV_ST1_EXPERIENCED: f64 = 62.7
+pub const IT_KV_ST2_ENTRY: f64 = 56.9
+pub const IT_KV_ST2_REGULAR: f64 = 64.6
+pub const IT_KV_ST2_EXPERIENCED: f64 = 76.2
+
+pub const BASELINE_SALARY_K: i64 = 60
+
+const AT_SV_RATE_REGULAR: f64 = 0.1807
+const AT_SV_RATE_SONDER: f64 = 0.1707
+const AT_SV_MONTHLY_CAP_2026: f64 = 6450.0
+const AT_SONDER_TAX_EXEMPT: f64 = 620.0
+
+pub struct SalaryContext {
+    pub archetype: str = "unknown"
+    pub comp_tier: f64 = 3.2
+    pub tax_exempt: bool = false
+}
+
+struct LevelBand {
+    min: f64
+    target: f64
+    max: f64
+    benchmark_floor: f64
+}
+
+struct EmployerBand {
+    mult: f64
+    half_width: f64
+    max_spread: f64
+    max_overpay_kv: f64
+    max_overpay_high: f64
+    label: str
+}
+
+priv fn level_band(level: str) -> LevelBand {
+    if level == "intern" { return LevelBand { min: 30.0, target: 35.0, max: 40.0, benchmark_floor: 30.0 } }
+    if level == "junior" { return LevelBand { min: 44.0, target: 50.0, max: 56.0, benchmark_floor: 45.7 } }
+    if level == "senior" { return LevelBand { min: 66.0, target: 73.0, max: 81.0, benchmark_floor: 64.6 } }
+    if level == "lead" { return LevelBand { min: 76.0, target: 85.0, max: 95.0, benchmark_floor: 76.2 } }
+    LevelBand { min: 54.0, target: 60.0, max: 67.0, benchmark_floor: 55.4 }
+}
+
+priv fn employer_band(ctx: Option<SalaryContext>) -> EmployerBand {
+    let .Some(c) = ctx else {
+        return EmployerBand { mult: 1.0, half_width: 0.09, max_spread: 14.0, max_overpay_kv: 0.20, max_overpay_high: 0.10, label: "" }
+    }
+    if c.archetype == "product-tech" && c.comp_tier >= 4.4 {
+        return EmployerBand { mult: 1.07, half_width: 0.10, max_spread: 16.0, max_overpay_kv: 0.25, max_overpay_high: 0.13, label: "Top global product tech band (+7%)" }
+    }
+    if c.archetype == "product-tech" {
+        return EmployerBand { mult: 1.00, half_width: 0.09, max_spread: 14.0, max_overpay_kv: 0.20, max_overpay_high: 0.10, label: "Vienna product tech band" }
+    }
+    if c.archetype == "intl-org-rd" {
+        return EmployerBand { mult: 1.02, half_width: 0.085, max_spread: 14.0, max_overpay_kv: 0.20, max_overpay_high: 0.09, label: "Int'l org / R&D pay band (+2%)" }
+    }
+    if c.archetype == "critical-infra" {
+        return EmployerBand { mult: 0.98, half_width: 0.08, max_spread: 13.0, max_overpay_kv: 0.19, max_overpay_high: 0.08, label: "Critical infra / public KV band (-2%, tighter spread)" }
+    }
+    if c.archetype == "bank-insurance" {
+        return EmployerBand { mult: 0.96, half_width: 0.08, max_spread: 12.0, max_overpay_kv: 0.18, max_overpay_high: 0.08, label: "Bank / insurance KV band (-4%, tighter spread)" }
+    }
+    if c.archetype == "consultancy" {
+        return EmployerBand { mult: 0.95, half_width: 0.085, max_spread: 12.0, max_overpay_kv: 0.18, max_overpay_high: 0.08, label: "IT consultancy pay band (-5%)" }
+    }
+    if c.archetype == "qa-agency" {
+        return EmployerBand { mult: 0.93, half_width: 0.075, max_spread: 11.0, max_overpay_kv: 0.15, max_overpay_high: 0.07, label: "QA agency pay band (-7%)" }
+    }
+    if c.archetype == "recruiter" {
+        return EmployerBand { mult: 0.95, half_width: 0.085, max_spread: 12.0, max_overpay_kv: 0.18, max_overpay_high: 0.08, label: "Agency listing band (-5%)" }
+    }
+    if c.archetype == "industrial-hw" {
+        return EmployerBand { mult: 0.96, half_width: 0.08, max_spread: 12.0, max_overpay_kv: 0.17, max_overpay_high: 0.08, label: "Industrial / hardware KV band (-4%)" }
+    }
+    EmployerBand { mult: 1.0, half_width: 0.09, max_spread: 14.0, max_overpay_kv: 0.20, max_overpay_high: 0.10, label: "" }
+}
+
+priv fn detect_seniority(title: str) -> str {
+    let t = lower_utf8(title)
+    if has_any_word_lower(t, ["lead", "architect", "principal", "head of", "head", "staff", "manager"]) { return "lead" }
+    if has_any_word_lower(t, ["senior", "sr", "specialist", "expert"]) { return "senior" }
+    if has_any_word_lower(t, ["junior", "jr", "graduate", "entry-level", "entry level"]) { return "junior" }
+    if has_any_word_lower(t, ["intern", "trainee", "praktikum", "student", "working student"]) { return "intern" }
+    "regular"
+}
+
+priv fn is_code_tech(t: str) -> bool {
+    t == "java" || t == "python" || t == "c#" || t == ".net" || t == "c++" || t == "go"
+        || t == "rust" || t == "kotlin" || t == "scala" || t == "typescript" || t == "javascript"
+        || t == "playwright" || t == "cypress" || t == "selenium" || t == "appium"
+        || t == "junit" || t == "pytest" || t == "nunit" || t == "rest assured"
+}
+
+priv fn is_platform_tech(t: str) -> bool {
+    t == "aws" || t == "azure" || t == "gcp" || t == "docker" || t == "kubernetes"
+        || t == "terraform" || t == "ci/cd" || t == "jenkins" || t == "github actions"
+        || t == "gitlab ci/cd" || t == "azure devops"
+}
+
+priv fn annual_thousands(val: Option<f64>) -> Option<f64> {
+    let .Some(v) = val else { return .None }
+    if !std.f64.is_finite(v) { return .None }
+    if v >= 20.0 && v <= 250.0 { return .Some(v) }
+    if v >= 20_000.0 && v <= 250_000.0 { return .Some(v / 1000.0) }
+    .None
+}
+
+priv fn round1(x: f64) -> f64 {
+    std.f64.round(x * 10.0) / 10.0
+}
+
+priv fn progressive_austrian_income_tax(taxable: f64) -> f64 {
+    if taxable <= 0.0 { return 0.0 }
+    let limits: [f64; 6] = [13_308.0, 21_617.0, 35_836.0, 69_166.0, 103_072.0, 1_000_000_000.0]
+    let rates: [f64; 6] = [0.0, 0.2, 0.3, 0.4, 0.48, 0.5]
+    let tax: f64 = 0.0
+    let prev: f64 = 0.0
+    for i in 0..6u64 {
+        if taxable <= prev { break }
+        let band_top = std.f64.min(taxable, limits[i])
+        tax += (band_top - prev) * rates[i]
+        prev = limits[i]
+    }
+    std.f64.max(0.0, tax - 463.0)
+}
+
+/// Estimates 2026 Austrian 14-payment gross-to-net breakdown from annual gross EUR thousands.
+pub fn estimate_austrian_net(annual_gross_k: f64) -> Option<NetEstimate> {
+    if !std.f64.is_finite(annual_gross_k) || annual_gross_k <= 0.0 { return .None }
+    let annual_gross = annual_gross_k * 1000.0
+    let monthly_gross_14 = annual_gross / 14.0
+
+    let regular_gross_annual = monthly_gross_14 * 12.0
+    let regular_sv_monthly = std.f64.min(monthly_gross_14, AT_SV_MONTHLY_CAP_2026) * AT_SV_RATE_REGULAR
+    let regular_sv_annual = regular_sv_monthly * 12.0
+    let regular_taxable = std.f64.max(0.0, regular_gross_annual - regular_sv_annual)
+    let regular_tax = progressive_austrian_income_tax(regular_taxable)
+    let regular_annual_net = regular_gross_annual - regular_sv_annual - regular_tax
+    let regular_month_net = regular_annual_net / 12.0
+
+    let sonder_gross_annual = monthly_gross_14 * 2.0
+    let sonder_sv_annual = std.f64.min(monthly_gross_14, AT_SV_MONTHLY_CAP_2026) * AT_SV_RATE_SONDER * 2.0
+    let sonder_taxable = std.f64.max(0.0, sonder_gross_annual - sonder_sv_annual - AT_SONDER_TAX_EXEMPT)
+    let sonder_tax = sonder_taxable * 0.06
+    let sonder_annual_net = sonder_gross_annual - sonder_sv_annual - sonder_tax
+    let sonderzahlung_net = sonder_annual_net / 2.0
+
+    let annual_net = regular_annual_net + sonder_annual_net
+    let avg_monthly_net_14 = annual_net / 14.0
+    let effective_deduction_pct = std.f64.round((1.0 - annual_net / annual_gross) * 100.0).to_i64()
+
+    .Some(NetEstimate {
+        annual_gross: std.f64.round(annual_gross).to_i64(),
+        monthly_gross_14: std.f64.round(monthly_gross_14).to_i64(),
+        regular_month_net: std.f64.round(regular_month_net).to_i64(),
+        sonderzahlung_net: std.f64.round(sonderzahlung_net).to_i64(),
+        avg_monthly_net_14: std.f64.round(avg_monthly_net_14).to_i64(),
+        annual_net: std.f64.round(annual_net).to_i64(),
+        effective_deduction_pct,
+    })
+}
+
+priv fn normalize_bounds(min_f: f64, target_f: f64, max_f: f64) -> (i64, i64, i64) {
+    let min_i = std.f64.round(min_f).to_i64()
+    if min_i < 24 { min_i = 24 }
+    let target_i = std.f64.round(target_f).to_i64()
+    if target_i < min_i { target_i = min_i }
+    let max_i = std.f64.round(max_f).to_i64()
+    if max_i < target_i { max_i = target_i }
+    if max_i > 135 { max_i = 135 }
+    if target_i > max_i { target_i = max_i }
+    if min_i > target_i { min_i = target_i }
+    (min_i, target_i, max_i)
+}
+
+priv fn finalize_range(move r: SalaryRange, tax_exempt: bool) -> SalaryRange {
+    r.tax_exempt = tax_exempt
+    if r.benchmark_floor > 0.0 {
+        r.it_kv_delta_pct = .Some(std.f64.round(((r.target.to_f64() - r.benchmark_floor) / r.benchmark_floor) * 100.0).to_i64())
+    } else {
+        r.it_kv_delta_pct = .None
+    }
+    r.net_estimate = if tax_exempt { .None } else { estimate_austrian_net(r.target.to_f64()) }
+    r
+}
+
+pub fn estimate_salary_range(role: Job, ctx: Option<SalaryContext> = .None) -> SalaryRange {
+    let tax_exempt = if ctx is .Some(c) { c.tax_exempt } else { false }
+    let level = detect_seniority(role.title)
+    let bench = level_band(level)
+    let band = employer_band(ctx)
+
+    let reasons: Vec<str> = ["2026 Vienna ${level} benchmark"]
+    let factors: Vec<SalaryFactor> = [SalaryFactor {
+        label: "2026 Vienna ${level} benchmark",
+        category: "baseline",
+        delta_min: bench.min,
+        delta_target: bench.target,
+        delta_max: bench.max,
+    }]
+
+    let tech_set: Set<str> = Set.new()
+    let tech_list: Vec<str> = []
+    for i in 0..role.tech_stack.len() {
+        let lt = lower_utf8(role.tech_stack[i])
+        if tech_set.insert(lt.clone()) {
+            tech_list.push(move lt)
+        }
+    }
+    let searchable = lower_utf8("${role.title} ${std.text.join(tech_list, " ")}")
+    let code_signals: i64 = 0
+    let platform_signals: i64 = 0
+    for i in 0..tech_list.len() {
+        if is_code_tech(tech_list[i]) { code_signals += 1 }
+        if is_platform_tech(tech_list[i]) { platform_signals += 1 }
+    }
+    let is_sdet = role.track.is_empty() || role.track == "sdet"
+    let has_auto = is_sdet && (
+        has_any_word_lower(searchable, ["sdet", "automation", "engineer in test", "test developer"])
+        || has_word_prefix_lower(searchable, "automatisier")
+        || code_signals > 0
+    )
+
+    let raw_skill_delta: f64 = 0.0
+    let skill_labels: Vec<str> = []
+    let skill_cats: Vec<str> = []
+    let skill_vals: Vec<f64> = []
+    if has_auto {
+        raw_skill_delta += 2.0
+        skill_labels.push("test automation scope"); skill_cats.push("skill"); skill_vals.push(2.0)
+    }
+    if code_signals >= 2 {
+        raw_skill_delta += 2.0
+        skill_labels.push("code-intensive stack"); skill_cats.push("skill"); skill_vals.push(2.0)
+    } else if code_signals == 1 {
+        raw_skill_delta += 1.0
+        skill_labels.push("coding stack"); skill_cats.push("skill"); skill_vals.push(1.0)
+    }
+    if platform_signals > 0 {
+        raw_skill_delta += 1.5
+        skill_labels.push("cloud/CI ownership"); skill_cats.push("platform"); skill_vals.push(1.5)
+    }
+    if has_any_word_lower(searchable, ["performance", "load", "security", "embedded", "mobile", "api", "integration"]) {
+        raw_skill_delta += 1.5
+        skill_labels.push("specialist testing domain"); skill_cats.push("domain"); skill_vals.push(1.5)
+    }
+    if !has_auto && has_any_word_lower(searchable, ["manual", "functional tester", "test analyst"]) {
+        raw_skill_delta -= 5.0
+        skill_labels.push("manual-testing weighting"); skill_cats.push("skill"); skill_vals.push(-5.0)
+    }
+
+    let capped_skill = std.f64.clamp(raw_skill_delta, -5.0, 6.0)
+    let scale = if raw_skill_delta != 0.0 { capped_skill / raw_skill_delta } else { 1.0 }
+    for i in 0..skill_labels.len() {
+        let applied = round1(skill_vals[i] * scale)
+        reasons.push(skill_labels[i].clone())
+        factors.push(SalaryFactor {
+            label: skill_labels[i].clone(),
+            category: skill_cats[i].clone(),
+            delta_min: applied,
+            delta_target: applied,
+            delta_max: applied,
+        })
+    }
+
+    let track_delta: f64 = 0.0
+    if role.track == "ai-eng" {
+        track_delta = 5.0
+        reasons.push("Vienna AI / LLM market band")
+        factors.push(SalaryFactor { label: "Vienna AI / LLM market band", category: "track", delta_min: 4.0, delta_target: 5.0, delta_max: 6.0 })
+    } else if role.track == "swe-platform" {
+        track_delta = 3.0
+        reasons.push("Vienna Platform / SRE market band")
+        factors.push(SalaryFactor { label: "Vienna Platform / SRE market band", category: "track", delta_min: 2.0, delta_target: 3.0, delta_max: 4.0 })
+    } else if role.track == "swe-python" {
+        track_delta = 2.0
+        reasons.push("Vienna Backend / Python SWE band")
+        factors.push(SalaryFactor { label: "Vienna Backend / Python SWE band", category: "track", delta_min: 1.0, delta_target: 2.0, delta_max: 3.0 })
+    }
+
+    let model_target = bench.target + capped_skill + track_delta
+    if !band.label.is_empty() && band.mult != 1.0 {
+        let before = model_target
+        model_target = model_target * band.mult
+        let arch_delta = round1(model_target - before)
+        reasons.push(band.label.clone())
+        factors.push(SalaryFactor {
+            label: band.label.clone(),
+            category: "employer",
+            delta_min: arch_delta,
+            delta_target: arch_delta,
+            delta_max: arch_delta,
+        })
+    }
+
+    let company_salary = annual_thousands(role.reported_salary)
+    if company_salary is .Some(cs) {
+        let delta = (cs - model_target) * 0.3
+        let rd = round1(delta)
+        model_target += delta
+        reasons.push("company-reported salary anchor")
+        factors.push(SalaryFactor {
+            label: "company-reported salary anchor (€${std.f64.round(cs).to_i64()}k)",
+            category: "anchor",
+            delta_min: rd,
+            delta_target: rd,
+            delta_max: rd,
+        })
+    }
+
+    let adv_min = annual_thousands(role.advertised_salary_min)
+    let adv_max = annual_thousands(role.advertised_salary_max)
+
+    // Tier 1: Advertised range (both min & max)
+    if adv_min is .Some(a_min) && adv_max is .Some(a_max) && a_max > a_min {
+        let lo = std.f64.min(a_min, a_max)
+        let hi = std.f64.max(a_min, a_max)
+        let mid = (lo + hi) / 2.0
+        let (n_min, n_target, n_max) = normalize_bounds(lo, mid, hi)
+        return finalize_range(SalaryRange {
+            min: n_min,
+            target: n_target,
+            max: n_max,
+            stated_floor: .Some(std.f64.round(lo).to_i64()),
+            floor_regime: "",
+            evidence: "advertised-range",
+            evidence_tier: 1,
+            confidence: "high",
+            label: "Advertised range",
+            level,
+            benchmark_floor: bench.benchmark_floor,
+            it_kv_delta_pct: .None,
+            tax_exempt,
+            net_estimate: .None,
+            reasons: ["salary range stated in listing"],
+            factors: [SalaryFactor {
+                label: "Salary range stated in listing (€${std.f64.round(lo).to_i64()}–${std.f64.round(hi).to_i64()}k)",
+                category: "advertised",
+                delta_min: std.f64.round(lo),
+                delta_target: std.f64.round(mid),
+                delta_max: std.f64.round(hi),
+            }],
+        }, tax_exempt)
+    }
+
+    // Tier 2: Austrian legal minimum floor + smooth monotonic Überzahlung curve
+    if adv_min is .Some(floor) {
+        let stated_floor = std.f64.round(floor).to_i64()
+        let half_spread_cap = band.max_spread / 2.0
+        let floor_progress = std.f64.clamp((floor - 55.0) / 15.0, 0.0, 1.0)
+        let max_overpay = band.max_overpay_kv * (1.0 - floor_progress) + band.max_overpay_high * floor_progress
+        let gap_ratio = if bench.target > 0.0 { std.f64.clamp((bench.target - floor) / bench.target, 0.0, 1.0) } else { 0.0 }
+        let floor_weight = std.f64.clamp(0.45 + std.f64.pow(gap_ratio, 1.3) * 0.55, 0.45, 0.90)
+        let blended = floor * floor_weight + model_target * (1.0 - floor_weight)
+        let target = std.f64.clamp(blended, floor * 1.05, floor * (1.0 + max_overpay))
+        let lo = std.f64.max(floor, target - half_spread_cap)
+        let hi = std.f64.min(target + half_spread_cap, floor * (1.0 + max_overpay + 0.10))
+        let (n_min, n_target, n_max) = normalize_bounds(lo, target, hi)
+
+        let (regime, expl) = if floor < bench.min * 0.80 {
+            ("low-band", "Low stated floor (€${stated_floor}k) — anchored toward employer band")
+        } else if floor <= std.f64.min(bench.benchmark_floor * 1.04, 65.5) {
+            ("kv-statutory", "Statutory KV floor stated (€${stated_floor}k) + realistic Vienna Überzahlung")
+        } else {
+            ("above-kv", "Above-KV floor stated (€${stated_floor}k) — tight negotiated band")
+        }
+
+        let all_reasons: Vec<str> = [expl.clone()]
+        for i in 0..reasons.len() { all_reasons.push(reasons[i].clone()) }
+        let all_factors: Vec<SalaryFactor> = [SalaryFactor {
+            label: expl,
+            category: "advertised",
+            delta_min: stated_floor.to_f64(),
+            delta_target: std.f64.round(target),
+            delta_max: std.f64.round(hi),
+        }]
+        for i in 0..factors.len() { all_factors.push(factors[i].clone()) }
+
+        return finalize_range(SalaryRange {
+            min: n_min,
+            target: n_target,
+            max: n_max,
+            stated_floor: .Some(stated_floor),
+            floor_regime: regime,
+            evidence: "advertised-minimum",
+            evidence_tier: 2,
+            confidence: "medium-high",
+            label: "Floor €${stated_floor}k · est. Vienna band",
+            level,
+            benchmark_floor: bench.benchmark_floor,
+            it_kv_delta_pct: .None,
+            tax_exempt,
+            net_estimate: .None,
+            reasons: all_reasons,
+            factors: all_factors,
+        }, tax_exempt)
+    }
+
+    // Tier 3/4: Calibrated Vienna benchmark
+    let half = std.f64.min(band.max_spread / 2.0, std.f64.max(4.0, model_target * band.half_width))
+    let (n_min, n_target, n_max) = normalize_bounds(model_target - half, model_target, model_target + half)
+    let has_anchor = company_salary.is_some()
+    finalize_range(SalaryRange {
+        min: n_min,
+        target: n_target,
+        max: n_max,
+        stated_floor: .None,
+        floor_regime: "",
+        evidence: if has_anchor { "company-market-model" } else { "market-model" },
+        evidence_tier: if has_anchor { 3 } else { 4 },
+        confidence: if has_anchor { "medium" } else { "medium-low" },
+        label: if has_anchor { "Company anchor + market band" } else { "Vienna market band" },
+        level,
+        benchmark_floor: bench.benchmark_floor,
+        it_kv_delta_pct: .None,
+        tax_exempt,
+        net_estimate: .None,
+        reasons,
+        factors,
+    }, tax_exempt)
+}
+
+pub fn evaluate_salary_fit(range: Option<SalaryRange>, profile: Profile) -> Option<SalaryFit> {
+    let .Some(r) = range else { return .None }
+    let floor = if profile.salary_floor > 0 { profile.salary_floor } else { 0 }
+    let target = if profile.salary_target > 0 {
+        profile.salary_target
+    } else if floor > 0 {
+        floor + 15
+    } else {
+        70
+    }
+    let stretch = if profile.salary_stretch > 0 { profile.salary_stretch } else { target + 15 }
+    let delta_target = r.target - target
+    let delta_floor: Option<i64> = if floor > 0 { .Some(r.target - floor) } else { .None }
+
+    if r.target >= stretch {
+        return .Some(SalaryFit { status: "stretch", label: "Above stretch goal", delta_to_target: delta_target, delta_to_floor: delta_floor })
+    }
+    if r.target >= target {
+        return .Some(SalaryFit { status: "on-target", label: "Meets target", delta_to_target: delta_target, delta_to_floor: delta_floor })
+    }
+    if floor > 0 && r.target >= floor {
+        return .Some(SalaryFit { status: "above-floor", label: "Above floor", delta_to_target: delta_target, delta_to_floor: delta_floor })
+    }
+    if floor > 0 && r.max >= floor {
+        return .Some(SalaryFit { status: "borderline", label: "Upper band meets floor", delta_to_target: delta_target, delta_to_floor: delta_floor })
+    }
+    if floor > 0 {
+        return .Some(SalaryFit { status: "below-floor", label: "Below floor", delta_to_target: delta_target, delta_to_floor: delta_floor })
+    }
+    .Some(SalaryFit { status: "neutral", label: "Market benchmark", delta_to_target: delta_target, delta_to_floor: delta_floor })
+}

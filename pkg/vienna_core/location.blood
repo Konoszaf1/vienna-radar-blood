@@ -1,0 +1,340 @@
+/// Vienna location resolution, haversine commute calculation, map tile configs,
+/// pin stacking, salary color palette, and XSS-safe popup HTML builder.
+namespace vienna_core
+
+const GENERIC_TOL: f64 = 0.001
+
+pub fn is_generic_vienna_coord(lat_opt: Option<f64>, lng_opt: Option<f64>) -> bool {
+    let .Some(lat) = lat_opt else { return true }
+    let .Some(lng) = lng_opt else { return true }
+    let lats: [f64; 3] = [48.1857192, 48.1822872, 48.2083537]
+    let lngs: [f64; 3] = [16.4221587, 16.3923295, 16.3725042]
+    for i in 0..3u64 {
+        if std.f64.abs(lats[i] - lat) < GENERIC_TOL && std.f64.abs(lngs[i] - lng) < GENERIC_TOL {
+            return true
+        }
+    }
+    false
+}
+
+pub fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let r = 6371.0
+    let rad = std.f64.PI / 180.0
+    let d_lat = (lat2 - lat1) * rad
+    let d_lng = (lng2 - lng1) * rad
+    let s1 = std.f64.sin(d_lat / 2.0)
+    let s2 = std.f64.sin(d_lng / 2.0)
+    let a = s1 * s1 + std.f64.cos(lat1 * rad) * std.f64.cos(lat2 * rad) * s2 * s2
+    let clamped = std.f64.clamp(a, 0.0, 1.0)
+    r * 2.0 * std.f64.atan2(std.f64.sqrt(clamped), std.f64.sqrt(1.0 - clamped))
+}
+
+pub struct ResolvedLocation {
+    pub lat: Option<f64>
+    pub lng: Option<f64>
+    pub address: Option<str>
+    pub source: str
+}
+
+priv fn lookup_loc_cache(cache: Map<str, LocationEntry>, name: str) -> Option<LocationEntry> {
+    if cache.is_empty() || name.is_empty() { return .None }
+    let lo = lower_utf8(name).trim()
+    let norm = normalize_company_name(name)
+    if cache.lookup(lo) is .Some(hit) {
+        if !is_generic_vienna_coord(hit.lat, hit.lng) { return .Some(hit) }
+    }
+    if !norm.is_empty() {
+        if cache.lookup(norm) is .Some(hit) {
+            if !is_generic_vienna_coord(hit.lat, hit.lng) { return .Some(hit) }
+        }
+        let keys = cache.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with("_") { continue }
+            if normalize_company_name(k) == norm {
+                if cache.lookup(k) is .Some(hit) {
+                    if !is_generic_vienna_coord(hit.lat, hit.lng) { return .Some(hit) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_company_location(
+    roles: [Job],
+    locations_cache: Map<str, LocationEntry>,
+    manual_overrides: Map<str, LocationEntry>,
+) -> ResolvedLocation {
+    let seen_names: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for i in 0..roles.len() {
+        let c = roles[i].company.trim()
+        if !c.is_empty() && seen_names.insert(c.clone()) {
+            names.push(move c)
+        }
+    }
+
+    for i in 0..names.len() {
+        if lookup_loc_cache(manual_overrides, names[i]) is .Some(hit) {
+            return ResolvedLocation { lat: hit.lat, lng: hit.lng, address: hit.address, source: "manual" }
+        }
+    }
+    for i in 0..names.len() {
+        if lookup_loc_cache(locations_cache, names[i]) is .Some(hit) {
+            return ResolvedLocation { lat: hit.lat, lng: hit.lng, address: hit.address, source: "cache" }
+        }
+    }
+
+    for i in 0..roles.len() {
+        let r = roles[i]
+        if !is_generic_vienna_coord(r.lat, r.lng) {
+            return ResolvedLocation { lat: r.lat, lng: r.lng, address: r.address.clone(), source: "role-specific" }
+        }
+    }
+
+    for i in 0..roles.len() {
+        let r = roles[i]
+        if r.lat.is_some() && r.lng.is_some() {
+            return ResolvedLocation { lat: .None, lng: .None, address: r.address.clone(), source: "unresolved" }
+        }
+    }
+
+    ResolvedLocation { lat: .None, lng: .None, address: .None, source: "unresolved" }
+}
+
+/// Extracts Vienna district (`1. Bezirk` .. `23. Bezirk`) from a 4-digit Austrian postcode (1010..1230).
+pub fn district_label(values: Vec<str>) -> str {
+    let joined = std.text.join(values, " ")
+    let n = joined.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        if joined.byte(i) == '1'
+            && joined.byte(i + 1) >= '0' && joined.byte(i + 1) <= '9'
+            && joined.byte(i + 2) >= '0' && joined.byte(i + 2) <= '9'
+            && joined.byte(i + 3) >= '0' && joined.byte(i + 3) <= '9'
+        {
+            let left_ok = i == 0 || !is_word_byte(joined.byte(i - 1))
+            let right_ok = i + 4 == n || !is_word_byte(joined.byte(i + 4))
+            if left_ok && right_ok {
+                let code = std.num.parse_i64(joined[i..(i + 4)]) ?? 0
+                if code >= 1010 && code <= 1239 && (code - 1000) % 10 == 0 {
+                    let dist = (code - 1000) / 10
+                    if dist >= 1 && dist <= 23 {
+                        return "${dist}. Bezirk"
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let lo = lower_utf8(joined)
+    if has_any_word_lower(lo, ["wien", "vienna"]) { return "Wien" }
+    for j in 0..values.len() {
+        let v = values[j].trim()
+        if !v.is_empty() { return v }
+    }
+    "Unknown"
+}
+
+pub fn compute_commute_info(company: CompanyEntry, home_lat: f64, home_lng: f64) -> Option<CommuteInfo> {
+    if company.remote_only {
+        return .Some(CommuteInfo {
+            distance_km: .None,
+            est_minutes: 0,
+            mode_label: "Remote",
+            short_label: "Remote",
+            tier: "remote",
+        })
+    }
+    if is_generic_vienna_coord(company.lat, company.lng) {
+        return .None
+    }
+    let .Some(lat) = company.lat else { return .None }
+    let .Some(lng) = company.lng else { return .None }
+    let km = haversine_km(home_lat, home_lng, lat, lng)
+    let rounded_km = std.f64.round(km * 10.0) / 10.0
+    let km_str = format_f64_1(rounded_km)
+
+    if km < 2.0 {
+        let walk_m = std.f64.round(km * 12.0).to_i64()
+        let bike_m = std.f64.round(km * 5.0).to_i64()
+        let est = if walk_m < 5 { 5 } else { walk_m }
+        let bike = if bike_m < 5 { 5 } else { bike_m }
+        return .Some(CommuteInfo {
+            distance_km: .Some(rounded_km),
+            est_minutes: est,
+            mode_label: "Walk / short bike",
+            short_label: "${km_str} km · ~${bike}m bike",
+            tier: "near",
+        })
+    }
+    if km < 5.0 {
+        let mins = std.f64.round(km * 4.0 + 4.0).to_i64()
+        return .Some(CommuteInfo {
+            distance_km: .Some(rounded_km),
+            est_minutes: mins,
+            mode_label: "Bike / quick U-Bahn",
+            short_label: "${km_str} km · ~${mins}m",
+            tier: "mid",
+        })
+    }
+    if km < 10.0 {
+        let mins = std.f64.round(km * 3.5 + 8.0).to_i64()
+        return .Some(CommuteInfo {
+            distance_km: .Some(rounded_km),
+            est_minutes: mins,
+            mode_label: "Transit (U-Bahn / S-Bahn)",
+            short_label: "${km_str} km · ~${mins}m",
+            tier: "far",
+        })
+    }
+    let mins = std.f64.round(km * 3.2 + 12.0).to_i64()
+    .Some(CommuteInfo {
+        distance_km: .Some(rounded_km),
+        est_minutes: mins,
+        mode_label: "Longer commute",
+        short_label: "${km_str} km · ~${mins}m",
+        tier: "outer",
+    })
+}
+
+pub fn salary_color(estimate: Option<i64>) -> str {
+    let .Some(est) = estimate else { return "#6366f1" }
+    if est >= 70 { return "#10b981" }
+    if est >= 60 { return "#f59e0b" }
+    if est >= 55 { return "#fb923c" }
+    "#ef4444"
+}
+
+pub fn stem_height(stack_pos: u64, slot_height: u64 = 28) -> u64 {
+    stack_pos * slot_height
+}
+
+pub fn compute_stacking_index(companies: [CompanyEntry], threshold: f64 = 0.0002) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let g_lats: Vec<f64> = []
+    let g_lngs: Vec<f64> = []
+    let g_counts: Vec<u64> = []
+    for i in 0..companies.len() {
+        let c = companies[i]
+        let .Some(lat) = c.lat else { continue }
+        let .Some(lng) = c.lng else { continue }
+        let placed = false
+        for g in 0..g_lats.len() {
+            if std.f64.abs(g_lats[g] - lat) < threshold && std.f64.abs(g_lngs[g] - lng) < threshold {
+                out.insert(c.id.clone(), g_counts[g])
+                g_counts[g] += 1
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            out.insert(c.id.clone(), 0)
+            g_lats.push(lat)
+            g_lngs.push(lng)
+            g_counts.push(1)
+        }
+    }
+    out
+}
+
+pub struct MapTileConfig {
+    pub url: str
+    pub attribution: str
+    pub tile_filter: str
+    pub subdomains: str
+}
+
+pub fn map_tile_config(style: str, carto_key: str = "") -> MapTileConfig {
+    let osm_attr = "&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors"
+    if style == "basemap-at" {
+        return MapTileConfig {
+            url: "https://mapsneu.wien.gv.at/basemap/bmapgrau/normal/google3857/{z}/{y}/{x}.png",
+            attribution: "Basemap: <a href=\"https://basemap.at\">basemap.at</a> · ${osm_attr}",
+            tile_filter: "dark-ogd",
+            subdomains: "",
+        }
+    }
+    let key = carto_key.trim()
+    if !key.is_empty() {
+        let variant = if style == "street" { "rastertiles/voyager" } else { "dark_all" }
+        return MapTileConfig {
+            url: "https://{s}.basemaps.cartocdn.com/${variant}/{z}/{x}/{y}{r}.png?key=${percent_encode(key)}",
+            attribution: "${osm_attr} &copy; <a href=\"https://carto.com/attributions\">CARTO</a>",
+            tile_filter: "none",
+            subdomains: "abcd",
+        }
+    }
+    MapTileConfig {
+        url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attribution: osm_attr,
+        tile_filter: if style == "street" { "none" } else { "dark-osm" },
+        subdomains: "",
+    }
+}
+
+pub fn build_popup_html(
+    c: CompanyEntry,
+    sal: Option<CompanySalary>,
+    km: f64,
+    feed_status: str,
+) -> str {
+    let best_est: Option<i64> = if sal is .Some(s) { s.best } else { .None }
+    let color = salary_color(best_est)
+    let e_name = web.escape_html(c.name)
+    let e_addr = web.escape_html(c.address)
+    let commute_note = if km < 2.0 { "🚶 walkable" }
+        else if km < 5.0 { "🚲 bikeable" }
+        else if km < 12.0 { "🚇 quick transit" }
+        else { "🚆 longer commute" }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<div style=\"font-family:var(--font-sans);min-width:260px;padding:4px\">")
+    out.push_str("<div style=\"display:flex;align-items:center;gap:8px;margin-bottom:10px\">")
+    out.push_str("<div style=\"font-size:15px;font-weight:700;color:#fafafa\">")
+    out.push_str(e_name)
+    out.push_str("</div>")
+    let status_lbl = if feed_status == "stale" { "Stale" } else if feed_status == "partial" { "Partial" } else { "Verified" }
+    let status_col = if feed_status == "stale" { "#f59e0b" } else { "#06b6d4" }
+    out.push_str("<span style=\"margin-left:auto;padding:2px 8px;border-radius:99px;font-size:10px;font-weight:600;color:${status_col};background:${status_col}20;border:1px solid ${status_col}30\">${status_lbl}</span></div>")
+
+    out.push_str("<div style=\"display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:10px\">")
+    if sal is .Some(s) {
+        if s.best_range is .Some(br) {
+            out.push_str("<div style=\"background:#18181b;padding:6px 8px;border-radius:6px;text-align:center\"><div style=\"font-size:9px;color:#a1a1aa;text-transform:uppercase\">Salary</div><div style=\"font-size:13px;font-weight:700;color:${color}\">€${br.min}–${br.max}k</div></div>")
+        }
+    }
+    out.push_str("<div style=\"background:#18181b;padding:6px 8px;border-radius:6px;text-align:center\"><div style=\"font-size:9px;color:#a1a1aa;text-transform:uppercase\">Distance</div><div style=\"font-size:13px;font-weight:700;color:#d4d4d8\">${format_f64_1(km)} km</div></div>")
+    out.push_str("<div style=\"background:#18181b;padding:6px 8px;border-radius:6px;text-align:center\"><div style=\"font-size:9px;color:#a1a1aa;text-transform:uppercase\">Commute</div><div style=\"font-size:11px;font-weight:600;color:#d4d4d8\">${commute_note}</div></div>")
+    out.push_str("</div>")
+
+    if !e_addr.is_empty() {
+        out.push_str("<div style=\"font-size:11px;color:#a1a1aa;margin-bottom:8px\">📍 ${e_addr}</div>")
+    }
+
+    if !c.open_roles.is_empty() {
+        out.push_str("<div style=\"margin-top:6px\"><div style=\"font-size:9px;color:#a1a1aa;text-transform:uppercase;margin-bottom:4px\">Open roles (${c.open_roles.len()})</div>")
+        let limit = if c.open_roles.len() > 4 { 4 } else { c.open_roles.len() }
+        for i in 0..limit {
+            let role = c.open_roles[i]
+            let et = web.escape_html(role.title)
+            if is_http_url(role.url) {
+                let eu = web.escape_html(role.url)
+                out.push_str("<a href=\"${eu}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"display:block;padding:4px 6px;margin:2px 0;background:#18181b;border-radius:4px;color:#d4d4d8;text-decoration:none;font-size:11px;border:1px solid #27272a\">${et}</a>")
+            } else {
+                out.push_str("<div style=\"padding:4px 6px;margin:2px 0;background:#18181b;border-radius:4px;color:#d4d4d8;font-size:11px\">${et}</div>")
+            }
+        }
+        out.push_str("</div>")
+    }
+
+    out.push_str("<div style=\"display:flex;gap:6px;margin-top:10px\">")
+    out.push_str("<button type=\"button\" data-vr-inspect=\"1\" style=\"flex:1;padding:7px;background:#4f46e5;color:#fff;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer\">Inspect company</button>")
+    if is_http_url(c.job_url) {
+        let eu = web.escape_html(c.job_url)
+        out.push_str("<a href=\"${eu}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"padding:7px 10px;background:#18181b;color:#a5b4fc;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600;border:1px solid #27272a\">Listing ↗</a>")
+    }
+    out.push_str("</div></div>")
+    std.text.from_utf8_lossy(out.view_of())
+}

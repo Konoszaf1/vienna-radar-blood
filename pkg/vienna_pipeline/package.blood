@@ -1,0 +1,16 @@
+/// Native Blood daily job scraping, Vienna ATS ingestion, enrichment, liveness verification,
+/// and feed lifecycle CLI. Shares vienna_core directly with the WASM dashboard.
+Package {
+    name: "vienna_pipeline"
+    src: "."
+    entry: "vienna_pipeline.main"
+    caps: [.Fs, .Net, .Clock, .Stdio, .Env, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "vienna_core" }
+        Dep {
+            name: "http",
+            source: .Blood,
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler],
+        }
+    ]
+}

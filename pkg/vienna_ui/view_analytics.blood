@@ -1,0 +1,250 @@
+/// AnalyticsView with 7 KPI tiles, market pulse deltas, and pure-Blood SVG LineChart & BarChart.
+namespace vienna_ui
+
+fn render_bar_chart_svg(
+    title: str,
+    items: [vienna_core.ChartDatum],
+    color: str,
+    suffix: str,
+) -> web.Html {
+    if items.is_empty() {
+        return web.Html.trusted("<div class=\"vr-kicker\">No data available for current scope.</div>")
+    }
+    let max_v: i64 = 1
+    for i in 0..items.len() {
+        if items[i].value > max_v { max_v = items[i].value }
+    }
+    let row_h: i64 = 28
+    let pad_top: i64 = 8
+    let label_w: i64 = 152
+    let bar_max_w: i64 = 250
+    let w: i64 = 480
+    let h: i64 = pad_top + items.len().to_i64() * row_h + 8
+    let esc_title = web.escape_html(title)
+
+    let parts: Vec<str> = [
+        "<svg class=\"vr-svg-chart\" viewBox=\"0 0 ${w} ${h}\" role=\"img\" aria-label=\"${esc_title}\"><title>${esc_title}</title>"
+    ]
+    for i in 0..items.len() {
+        let it = items[i]
+        let y = pad_top + i.to_i64() * row_h
+        let bw: i64 = ((it.value.to_f64() / max_v.to_f64()) * bar_max_w.to_f64()).round().to_i64()
+        let bar_w = if bw < 3 && it.value > 0 { 3 } else { bw }
+        let lbl = web.escape_html(vienna_core.truncate_chars(it.name, 22))
+        let val_str = web.escape_html("${it.value}${suffix}")
+        parts.push("<text x=\"0\" y=\"${y + 16}\" fill=\"#d4d4d8\" font-size=\"12\" font-family=\"DM Sans, system-ui, sans-serif\">${lbl}</text>")
+        parts.push("<rect x=\"${label_w}\" y=\"${y + 5}\" width=\"${bar_max_w}\" height=\"14\" rx=\"4\" fill=\"#18181f\"/>")
+        parts.push("<rect x=\"${label_w}\" y=\"${y + 5}\" width=\"${bar_w}\" height=\"14\" rx=\"4\" fill=\"${web.escape_html(color)}\"/>")
+        parts.push("<text x=\"${label_w + bar_max_w + 10}\" y=\"${y + 16}\" fill=\"#f4f4f5\" font-size=\"11.5\" font-family=\"DM Mono, monospace\">${val_str}</text>")
+    }
+    parts.push("</svg>")
+    web.Html.trusted(std.text.join(parts, ""))
+}
+
+fn render_line_chart_svg(
+    title: str,
+    points: [vienna_core.LinePoint],
+) -> web.Html {
+    if points.is_empty() {
+        return web.Html.trusted("<div class=\"vr-kicker\">Historical snapshots accumulate daily from the Blood pipeline.</div>")
+    }
+    let w: i64 = 720
+    let h: i64 = 200
+    let pad_l: i64 = 38
+    let pad_r: i64 = 18
+    let pad_t: i64 = 16
+    let pad_b: i64 = 30
+    let inner_w = (w - pad_l - pad_r).to_f64()
+    let inner_h = (h - pad_t - pad_b).to_f64()
+
+    let max_y: i64 = 10
+    for i in 0..points.len() {
+        if points[i].y > max_y { max_y = points[i].y }
+    }
+    let esc_title = web.escape_html(title)
+
+    let job_pts: Vec<str> = []
+    let n = points.len()
+    for i in 0..n {
+        let frac = if n <= 1u64 { 0.5 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let x = (pad_l.to_f64() + frac * inner_w).round().to_i64()
+        let yj = (pad_t.to_f64() + inner_h * (1.0 - points[i].y.to_f64() / max_y.to_f64())).round().to_i64()
+        job_pts.push("${x},${yj}")
+    }
+
+    let first_date = web.escape_html(points[0].x)
+    let last_date = web.escape_html(points[n - 1u64].x)
+
+    let parts: Vec<str> = [
+        "<svg class=\"vr-svg-chart\" viewBox=\"0 0 ${w} ${h}\" role=\"img\" aria-label=\"${esc_title}\"><title>${esc_title}</title>",
+        "<line x1=\"${pad_l}\" y1=\"${pad_t}\" x2=\"${pad_l}\" y2=\"${h - pad_b}\" stroke=\"#26262e\" stroke-width=\"1\"/>",
+        "<line x1=\"${pad_l}\" y1=\"${h - pad_b}\" x2=\"${w - pad_r}\" y2=\"${h - pad_b}\" stroke=\"#26262e\" stroke-width=\"1\"/>",
+        "<text x=\"4\" y=\"${pad_t + 8}\" fill=\"#a1a1aa\" font-size=\"10.5\" font-family=\"DM Mono, monospace\">${max_y}</text>",
+        "<text x=\"4\" y=\"${h - pad_b}\" fill=\"#a1a1aa\" font-size=\"10.5\" font-family=\"DM Mono, monospace\">0</text>",
+        "<polyline fill=\"none\" stroke=\"#6366f1\" stroke-width=\"2.2\" points=\"${std.text.join(job_pts, " ")}\"/>",
+        "<text x=\"${pad_l}\" y=\"${h - 8}\" fill=\"#a1a1aa\" font-size=\"10.5\" font-family=\"DM Mono, monospace\">${first_date}</text>",
+        "<text x=\"${w - pad_r - 78}\" y=\"${h - 8}\" fill=\"#a1a1aa\" font-size=\"10.5\" font-family=\"DM Mono, monospace\">${last_date}</text>",
+        "<text x=\"${w - 160}\" y=\"14\" fill=\"#a5b4fc\" font-size=\"11\" font-family=\"DM Sans, sans-serif\">— Active Jobs</text>",
+        "</svg>",
+    ]
+    web.Html.trusted(std.text.join(parts, ""))
+}
+
+fn delta_text(d: Option<i64>) -> (str, str) {
+    match d {
+        .Some(v) if v > 0 => ("+${v}", "vr-delta vr-delta-pos")
+        .Some(v) if v < 0 => ("${v}", "vr-delta vr-delta-neg")
+        .Some(_) => ("0", "vr-delta vr-delta-neu")
+        .None => ("", "vr-delta vr-delta-neu")
+    }
+}
+
+pub fn draw_analytics_view(s: State, d: DerivedView, mut v: web.View<Msg>) {
+    let use_filtered = s.analytics_scope == "filtered"
+    let companies = if use_filtered { d.filtered } else { d.all_companies }
+    let jobs: Vec<vienna_core.Job> = []
+    let sal_vals: Vec<i64> = []
+    let eng_count: i64 = 0
+    let recent_7d: i64 = 0
+
+    for i in 0..companies.len() {
+        let c = companies[i]
+        if c.lang_req == "en" || c.lang_req == "de-basic" { eng_count += 1 }
+        if d.salaries.lookup(c.id) is .Some(cs) {
+            if cs.best is .Some(b) { sal_vals.push(b) }
+        }
+        for j in 0..c.open_roles.len() {
+            let jb = c.open_roles[j]
+            if vienna_core.matches_recency(jb, "7", s.now_ms) { recent_7d += 1 }
+            jobs.push(jb.clone())
+        }
+    }
+
+    let pulse = vienna_core.market_pulse(s.history)
+    let trend = vienna_core.active_listings_over_time(s.history, jobs, d.first_seen, s.last_updated, s.now_ms)
+    let tracks = vienna_core.track_breakdown(jobs)
+    let sal_bands = vienna_core.salary_tier_breakdown(companies, d.salaries)
+    let top_tech = vienna_core.top_tech_stack(companies, 10)
+    let top_emps = vienna_core.top_employers(companies, 10)
+    let langs = vienna_core.lang_req_breakdown(companies)
+    let districts = vienna_core.district_breakdown(companies)
+    let sources = vienna_core.source_breakdown(jobs)
+    let med_sal = vienna_core.median_i64(sal_vals)
+    let eng_pct: i64 = if companies.is_empty() { 0 } else { (eng_count * 100) / companies.len().to_i64() }
+
+    v.section(web.Attrs { class: "vr-analytics", label: "Market analytics" }) { v =>
+        v.attr("data-testid", "analytics-view")
+
+        // Scope bar
+        v.div(web.Attrs { class: "vr-scope-bar" }) { v =>
+            v.span(web.Attrs { class: "vr-scope-note" }) { v =>
+                v.text("Showing ")
+                v.el("strong") { v => v.text(if use_filtered { "Filtered slice (${companies.len()} companies)" } else { "Full Vienna market (${companies.len()} companies)" }) }
+                v.text(" · ${jobs.len()} active roles")
+            }
+            v.div(web.Attrs { class: "vr-seg-group", role: "group", label: "Analytics scope" }) { v =>
+                v.el("button", web.Attrs {
+                    key: "scope-market",
+                    class: if !use_filtered { "vr-seg-btn vr-seg-btn-active" } else { "vr-seg-btn" },
+                }) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.SetAnalyticsScope("market"))
+                    v.text("Full market")
+                }
+                v.el("button", web.Attrs {
+                    key: "scope-filtered",
+                    class: if use_filtered { "vr-seg-btn vr-seg-btn-active" } else { "vr-seg-btn" },
+                }) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.SetAnalyticsScope("filtered"))
+                    v.text("Filtered")
+                }
+            }
+        }
+
+        // 7 KPI tiles
+        let (dj_txt, dj_cls) = delta_text(pulse.jobs_delta)
+        let (dc_txt, dc_cls) = delta_text(pulse.companies_delta)
+        let med_sal_txt = match med_sal {
+            .Some(m) => "€${m}k"
+            .None => "—"
+        }
+
+        v.div(web.Attrs { class: "vr-kpi-grid" }) { v =>
+            draw_kpi_tile(mut v, "Active roles", "${jobs.len()}", dj_txt, dj_cls)
+            draw_kpi_tile(mut v, "Hiring companies", "${companies.len()}", dc_txt, dc_cls)
+            draw_kpi_tile(mut v, "Median est. salary", med_sal_txt, "", "vr-delta")
+            draw_kpi_tile(mut v, "English-friendly", "${eng_pct}%", "", "vr-delta")
+            draw_kpi_tile(mut v, "Posted ≤ 7d", "${recent_7d}", "", "vr-delta")
+            draw_kpi_tile(mut v, "Feed sources", "${sources.len()}", "", "vr-delta")
+            draw_kpi_tile(mut v, "Archived roles", "${s.archive.len()}", "", "vr-delta")
+        }
+
+        // Market activity trend line chart
+        v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+            v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Market Activity Trend") }
+                v.span(web.Attrs { class: "vr-chart-sub" }) { v => v.text("${trend.len()} daily snapshot(s)") }
+            }
+            v.html(render_line_chart_svg("Vienna Engineering Market Activity Trend", trend))
+        }
+
+        // 2-column SVG bar chart grids
+        v.div(web.Attrs { class: "vr-charts-2col" }) { v =>
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Role Tracks") }
+                }
+                v.html(render_bar_chart_svg("Role Track Breakdown", tracks, "#6366f1", ""))
+            }
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Salary Distribution (Est. Annual)") }
+                }
+                v.html(render_bar_chart_svg("Salary Distribution", sal_bands, "#10b981", ""))
+            }
+        }
+
+        v.div(web.Attrs { class: "vr-charts-2col" }) { v =>
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Top Tech Stack Demand") }
+                }
+                v.html(render_bar_chart_svg("Top Technologies", top_tech, "#06b6d4", ""))
+            }
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Top Hiring Companies") }
+                }
+                v.html(render_bar_chart_svg("Top Hiring Companies", top_emps, "#818cf8", " roles"))
+            }
+        }
+
+        v.div(web.Attrs { class: "vr-charts-2col" }) { v =>
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Language Requirements") }
+                }
+                v.html(render_bar_chart_svg("Language Requirements", langs, "#f59e0b", ""))
+            }
+            v.div(web.Attrs { class: "vr-chart-card" }) { v =>
+                v.div(web.Attrs { class: "vr-chart-head" }) { v =>
+                    v.h2(web.Attrs { class: "vr-chart-title" }) { v => v.text("Vienna Districts & Hubs") }
+                }
+                v.html(render_bar_chart_svg("Vienna Districts", districts, "#a78bfa", ""))
+            }
+        }
+    }
+}
+
+fn draw_kpi_tile(mut v: web.View<Msg>, label: str, val: str, delta: str, delta_cls: str) {
+    v.div(web.Attrs { class: "vr-kpi-tile" }) { v =>
+        v.div(web.Attrs { class: "vr-kpi-label" }) { v =>
+            v.span { v => v.text(label) }
+            if !delta.is_empty() {
+                v.span(web.Attrs { class: delta_cls }) { v => v.text(delta) }
+            }
+        }
+        v.div(web.Attrs { class: "vr-kpi-val" }) { v => v.text(val) }
+    }
+}

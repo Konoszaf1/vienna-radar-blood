@@ -1,0 +1,45 @@
+name: Daily Blood Pipeline Scrape & Verify
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.26
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.blood/0.0.26" "$HOME/.blood/bin"
+          gh release download v0.0.26 -R anomalyco/blood -p 'blood-0.0.26-x86_64-linux-gnu.tar.gz' -p 'SHA256SUMS' -D /tmp
+          (cd /tmp && grep 'blood-0.0.26-x86_64-linux-gnu.tar.gz' SHA256SUMS | sha256sum -c -)
+          tar -xzf /tmp/blood-0.0.26-x86_64-linux-gnu.tar.gz -C "$HOME/.blood/0.0.26" --strip-components=1
+          ln -sf "$HOME/.blood/0.0.26/bin/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and execute native Blood vienna-pipeline
+        run: |
+          mkdir -p target
+          blood build vienna_pipeline.main --opt 2 -o target/vienna-pipeline
+          ./target/vienna-pipeline run-all
+          ./target/vienna-pipeline validate
+
+      - name: Commit updated public/ feeds if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/
+          if git diff --cached --quiet; then
+            echo "No feed changes to commit."
+          else
+            git commit -m "chore(data): daily Blood pipeline update ($(date -u +%Y-%m-%d))"
+            git push
+          fi

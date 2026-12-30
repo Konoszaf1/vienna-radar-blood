@@ -1,0 +1,29 @@
+{
+  "boards": [
+    { "company": "Sentry", "provider": "greenhouse", "slug": "sentry", "city": "Wien" },
+    { "company": "Bitpanda", "provider": "greenhouse", "slug": "bitpanda", "city": "Wien" },
+    { "company": "N26", "provider": "greenhouse", "slug": "n26", "city": "Wien" },
+    { "company": "GoStudent", "provider": "greenhouse", "slug": "gostudent", "city": "Wien" },
+    { "company": "Storyblok", "provider": "greenhouse", "slug": "storyblok", "city": "Wien" },
+    { "company": "Adverity", "provider": "greenhouse", "slug": "adverity", "city": "Wien" },
+    { "company": "Refurbed", "provider": "greenhouse", "slug": "refurbed", "city": "Wien" },
+    { "company": "TourRadar", "provider": "greenhouse", "slug": "tourradar", "city": "Wien" },
+    { "company": "Prewave", "provider": "ashby", "slug": "prewave", "city": "Wien" },
+    { "company": "Ketryx", "provider": "ashby", "slug": "ketryx", "city": "Wien" },
+    { "company": "Linear", "provider": "ashby", "slug": "linear", "city": "Wien" },
+    { "company": "Waterdrop", "provider": "personio", "slug": "waterdrop", "city": "Wien" },
+    { "company": "PlanRadar", "provider": "personio", "slug": "planradar", "city": "Wien" },
+    { "company": "Byrd", "provider": "personio", "slug": "byrd", "city": "Wien" },
+    { "company": "Dynatrace", "provider": "smartrecruiters", "slug": "Dynatrace", "city": "Wien" },
+    { "company": "Bosch", "provider": "smartrecruiters", "slug": "BoschGroup", "city": "Wien" },
+    { "company": "Visa", "provider": "smartrecruiters", "slug": "Visa", "city": "Wien" },
+    { "company": "Snyk", "provider": "greenhouse", "slug": "snyk", "city": "Wien" },
+    { "company": "Datadog", "provider": "greenhouse", "slug": "datadog", "city": "Wien" },
+    { "company": "Cloudflare", "provider": "greenhouse", "slug": "cloudflare", "city": "Wien" },
+    { "company": "Grafana Labs", "provider": "greenhouse", "slug": "grafanalabs", "city": "Wien" },
+    { "company": "Elastic", "provider": "greenhouse", "slug": "elastic", "city": "Wien" },
+    { "company": "GitLab", "provider": "greenhouse", "slug": "gitlab", "city": "Wien" },
+    { "company": "Stripe", "provider": "greenhouse", "slug": "stripe", "city": "Wien" },
+    { "company": "Palantir", "provider": "lever", "slug": "palantir", "city": "Wien" }
+  ]
+}

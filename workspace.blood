@@ -1,0 +1,15 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/vienna_core",
+        "pkg/vienna_ui",
+        "pkg/vienna_wasm",
+        "pkg/vienna_site",
+        "pkg/vienna_pipeline",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

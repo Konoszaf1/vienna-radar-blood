@@ -1,0 +1,62 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lld and binaryen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld binaryen
+
+      - name: Install Blood v0.0.26
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.blood/0.0.26" "$HOME/.blood/bin"
+          gh release download v0.0.26 -R anomalyco/blood -p 'blood-0.0.26-x86_64-linux-gnu.tar.gz' -p 'SHA256SUMS' -D /tmp
+          (cd /tmp && grep 'blood-0.0.26-x86_64-linux-gnu.tar.gz' SHA256SUMS | sha256sum -c -)
+          tar -xzf /tmp/blood-0.0.26-x86_64-linux-gnu.tar.gz -C "$HOME/.blood/0.0.26" --strip-components=1
+          ln -sf "$HOME/.blood/0.0.26/bin/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build WASM and pre-rendered static site
+        env:
+          VIENNA_BASE_PATH: /vienna-radar-blood
+        run: |
+          mkdir -p target
+          blood build vienna_wasm.bw_call --emit cdylib --target wasm32-unknown-unknown --opt z --lto full -o target/vienna_radar.wasm
+          wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue target/vienna_radar.wasm -o target/vienna_radar.opt.wasm
+          blood build vienna_site.main --opt 2 -o target/vienna-site
+          ./target/vienna-site dist
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

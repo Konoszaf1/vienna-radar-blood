@@ -1,0 +1,177 @@
+/// SSR tests, HostSync/Backup round-trip tests, and pkg/verify finite-state model checking for vienna_ui.
+namespace vienna_ui
+
+fn sample_jobs_json() -> str {
+    r#"{"lastUpdated":"2026-12-29T10:00:00Z","jobs":[
+        {"id":"j1","url":"https://example.com/1","title":"Senior SDET Playwright","company":"Bitpanda","source":"ats-greenhouse","track":"sdet","techStack":["Playwright","Python","CI/CD"],"langReq":"en","advertisedSalaryMin":82000},
+        {"id":"j2","url":"https://example.com/2","title":"AI Engineer <script>alert(1)</script>","company":"Dynatrace","source":"karriere.at","track":"ai-eng","techStack":["Python","LLM","RAG"],"langReq":"en"}
+    ]}"#
+}
+
+test "SSR renders pre-seeded company cards and escapes XSS payloads" {
+    let props = Props {
+        base_path: "/vienna-radar-blood",
+        build_ts_ms: 1_767_009_600_000,
+        initial_jobs_json: sample_jobs_json(),
+        ..Props {}
+    }
+    let html = web.page(web.Head { title: vienna_core.APP_NAME }) { v =>
+        v.island(part().with(props.clone()), web.IslandOptions { key: "app" })
+    }
+    assert html.contains("Vienna Engineering Radar")
+    assert html.contains("data-testid=\"search-input\"")
+    assert html.contains("data-testid=\"company-card\"")
+    assert html.contains("Bitpanda")
+    assert html.contains("Dynatrace")
+    assert !html.contains("<script>alert(1)</script>")
+}
+
+test "URL query parsing, HostSync boot, and JSON backup import/export round-trip" {
+    let s = init(Props {
+        base_path: "/vienna-radar-blood",
+        build_ts_ms: 1_767_009_600_000,
+        initial_jobs_json: sample_jobs_json(),
+        ..Props {}
+    })
+    let c = web.Cmds.new<Msg>()
+
+    on(mut s, .HostSync(r#"{"kind":"boot","search":"?view=analytics&track=sdet&q=Bitpanda&shortlist=1","nowMs":1767010000000,"tzOffsetMin":-60,"storage":{}}"#), mut c)
+    assert s.view == "analytics"
+    assert s.filters.track == "sdet"
+    assert s.filters.search == "Bitpanda"
+    assert s.filters.pipeline == "shortlisted"
+
+    let url = build_query_url(s)
+    assert url.contains("view=analytics")
+    assert url.contains("track=sdet")
+    assert url.contains("shortlist=1")
+
+    // Shortlist company, export JSON backup, clear state, and restore
+    on(mut s, .ToggleShortlist("co-bitpanda"), mut c)
+    assert shortlist_count(s.pipeline) == 1
+    on(mut s, .ExportBackup, mut c)
+    assert s.download_rev == 1u64
+    let exported = s.download_json.clone()
+    assert exported.contains("co-bitpanda")
+
+    on(mut s, .ToggleShortlist("co-bitpanda"), mut c)
+    assert shortlist_count(s.pipeline) == 0
+    on(mut s, .SetImportText(exported), mut c)
+    on(mut s, .ApplyImportBackup, mut c)
+    assert shortlist_count(s.pipeline) == 1
+    assert s.import_error.is_empty()
+}
+
+// ── pkg/verify Finite-State UI Model Checking ────────────────────────────────
+
+@derive(Eq, Hash, Show)
+struct UiAbsState {
+    pub view: str
+    pub track: str
+    pub shortlist_only: bool
+    pub saved_a: bool
+    pub inspected: str
+    pub settings_open: bool
+}
+
+@derive(Copy, Eq, Show)
+enum UiAction {
+    ViewGrid
+    ViewMap
+    ViewAnalytics
+    TrackSdet
+    Reset
+    ToggleShortlistFilter
+    ToggleSaveA
+    InspectA
+    OpenSettings
+    Escape
+}
+
+@derive(Copy)
+struct UiModel {}
+
+fn run_action(st: UiAbsState, act: UiAction) -> State {
+    let s = init(Props {
+        base_path: "/vienna-radar-blood",
+        build_ts_ms: 1_767_009_600_000,
+        initial_jobs_json: sample_jobs_json(),
+        ..Props {}
+    })
+    s.view = st.view.clone()
+    s.filters.track = st.track.clone()
+    s.filters.pipeline = if st.shortlist_only { "shortlisted" } else { "all" }
+    if st.saved_a {
+        s.pipeline.push(PipelineKV { key: "co-bitpanda", val: vienna_core.PipelineEntry { status: "saved", updated_at: "" } })
+    }
+    s.inspected_id = st.inspected.clone()
+    s.settings_open = st.settings_open
+
+    let msg = match act {
+        .ViewGrid => Msg.SetView("grid"),
+        .ViewMap => Msg.SetView("map"),
+        .ViewAnalytics => Msg.SetView("analytics"),
+        .TrackSdet => Msg.SetTrack("sdet"),
+        .Reset => Msg.ResetFilters,
+        .ToggleShortlistFilter => Msg.ToggleShortlistOnly,
+        .ToggleSaveA => Msg.ToggleShortlist("co-bitpanda"),
+        .InspectA => Msg.InspectCompany("co-bitpanda", "salary"),
+        .OpenSettings => Msg.OpenSettings,
+        .Escape => Msg.CloseOverlay,
+    }
+    let c = web.Cmds.new<Msg>()
+    on(mut s, move msg, mut c)
+    s
+}
+
+impl verify.Model<UiAbsState, UiAction> for UiModel {
+    fn init(_m: Self, mut out: Vec<UiAbsState>) {
+        out.push(UiAbsState {
+            view: "grid",
+            track: "all",
+            shortlist_only: false,
+            saved_a: false,
+            inspected: "",
+            settings_open: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: UiAbsState, mut out: Vec<UiAction>) {
+        out.push(.ViewGrid)
+        out.push(.ViewMap)
+        out.push(.ViewAnalytics)
+        out.push(.TrackSdet)
+        out.push(.Reset)
+        out.push(.ToggleShortlistFilter)
+        out.push(.ToggleSaveA)
+        out.push(.InspectA)
+        out.push(.OpenSettings)
+        out.push(.Escape)
+    }
+
+    fn step(_m: Self, st: UiAbsState, a: UiAction) -> Option<UiAbsState> {
+        let next = run_action(st, a)
+        .Some(UiAbsState {
+            view: next.view,
+            track: next.filters.track,
+            shortlist_only: next.filters.pipeline == "shortlisted",
+            saved_a: shortlist_count(next.pipeline) > 0,
+            inspected: next.inspected_id,
+            settings_open: next.settings_open,
+        })
+    }
+
+    fn check(_m: Self, st: UiAbsState, mut broken: Vec<verify.FailureId>) {
+        if st.settings_open && !st.inspected.is_empty() {
+            broken.push(verify.FailureId.invariant("overlays", .Custom("mutually_exclusive")))
+        }
+        if st.view != "grid" && st.view != "map" && st.view != "analytics" {
+            broken.push(verify.FailureId.invariant("view", .Custom("valid_view")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves UI state-machine invariants across all reachable states" {
+    let sp = verify.spec<UiModel, UiAbsState, UiAction>(UiModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(1000u64), max_depth: .Some(10u64) })
+}

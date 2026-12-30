@@ -1,0 +1,166 @@
+/// Multi-source employer review aggregation (inline, kununu cache, manual, personal overlay).
+namespace vienna_core
+
+priv fn valid_score(v: Option<f64>) -> Option<f64> {
+    let .Some(n) = v else { return .None }
+    if !std.f64.is_finite(n) || n < 1.0 || n > 5.0 { return .None }
+    .Some(std.f64.round(n * 10.0) / 10.0)
+}
+
+priv fn valid_salary_k(v: Option<f64>) -> Option<i64> {
+    let .Some(n) = v else { return .None }
+    if !std.f64.is_finite(n) || n < 20.0 || n > 250.0 { return .None }
+    .Some(std.f64.round(n).to_i64())
+}
+
+priv fn find_rating_entry(m: Map<str, CompanyRatingEntry>, norm_key: str) -> Option<CompanyRatingEntry> {
+    if m.is_empty() || norm_key.is_empty() { return .None }
+    if m.lookup(norm_key) is .Some(e) { return .Some(e) }
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("_") { continue }
+        if normalize_company_name(k) == norm_key {
+            return m.lookup(k)
+        }
+    }
+    .None
+}
+
+pub fn build_company_research_links(company_name: str) -> ResearchLinks {
+    let enc = percent_encode(company_name.trim())
+    ResearchLinks {
+        kununu_search: "https://www.kununu.com/at/search?q=${enc}",
+        glassdoor_search: "https://www.glassdoor.at/Bewertungen/company-reviews.htm?sc.keyword=${enc}",
+        levels_search: "https://www.levels.fyi/companies/?search=${enc}",
+    }
+}
+
+pub fn resolve_company_reviews(
+    company_name: str,
+    roles: [Job],
+    ratings_cache: Map<str, CompanyRatingEntry>,
+    manual_ratings: Map<str, CompanyRatingEntry>,
+    user_overlay: Option<UserReviewOverlay>,
+) -> CompanyReviews {
+    let key = normalize_company_name(company_name)
+    let cached = find_rating_entry(ratings_cache, key)
+    let manual = find_rating_entry(manual_ratings, key)
+
+    let inline_kununu: Option<f64> = .None
+    let inline_glassdoor: Option<f64> = .None
+    let inline_salary: Option<i64> = .None
+    for i in 0..roles.len() {
+        if inline_kununu.is_none() { inline_kununu = valid_score(roles[i].kununu_score) }
+        if inline_glassdoor.is_none() { inline_glassdoor = valid_score(roles[i].glassdoor_score) }
+        if inline_salary.is_none() { inline_salary = valid_salary_k(roles[i].reported_salary) }
+    }
+
+    let cache_kununu: Option<f64> = .None
+    let cache_kununu_reviews: Option<i64> = .None
+    let cache_glassdoor: Option<f64> = .None
+    let cache_salary: Option<i64> = .None
+    if cached is .Some(c) {
+        if c.kununu is .Some(kr) {
+            cache_kununu = valid_score(kr.score)
+            if kr.reviews is .Some(rc) && rc > 0 { cache_kununu_reviews = .Some(rc) }
+        }
+        if c.glassdoor is .Some(gr) { cache_glassdoor = valid_score(gr.score) }
+        cache_salary = valid_salary_k(c.reported_salary)
+    }
+
+    let manual_kununu: Option<f64> = .None
+    let manual_glassdoor: Option<f64> = .None
+    let manual_salary: Option<i64> = .None
+    if manual is .Some(m) {
+        if m.kununu is .Some(kr) { manual_kununu = valid_score(kr.score) }
+        if m.glassdoor is .Some(gr) { manual_glassdoor = valid_score(gr.score) }
+        manual_salary = valid_salary_k(m.reported_salary)
+    }
+
+    let user_kununu: Option<f64> = .None
+    let user_glassdoor: Option<f64> = .None
+    let user_salary: Option<i64> = .None
+    let notes = ""
+    if user_overlay is .Some(u) {
+        user_kununu = valid_score(u.kununu)
+        user_glassdoor = valid_score(u.glassdoor)
+        user_salary = valid_salary_k(u.reported_salary)
+        notes = u.notes.trim()
+    }
+
+    let kununu = if user_kununu.is_some() { user_kununu }
+        else if manual_kununu.is_some() { manual_kununu }
+        else if inline_kununu.is_some() { inline_kununu }
+        else { cache_kununu }
+
+    let glassdoor = if user_glassdoor.is_some() { user_glassdoor }
+        else if manual_glassdoor.is_some() { manual_glassdoor }
+        else if inline_glassdoor.is_some() { inline_glassdoor }
+        else { cache_glassdoor }
+
+    let reported_salary = if user_salary.is_some() { user_salary }
+        else if manual_salary.is_some() { manual_salary }
+        else if inline_salary.is_some() { inline_salary }
+        else { cache_salary }
+
+    let sources: Vec<ReviewSourceItem> = []
+    if kununu is .Some(ks) {
+        sources.push(ReviewSourceItem {
+            id: "kununu",
+            label: "Kununu",
+            score: ks,
+            reviews: cache_kununu_reviews,
+            origin: if user_kununu.is_some() { "personal" } else if manual_kununu.is_some() { "manual" } else { "feed" },
+        })
+    }
+    if glassdoor is .Some(gs) {
+        sources.push(ReviewSourceItem {
+            id: "glassdoor",
+            label: "Glassdoor",
+            score: gs,
+            reviews: .None,
+            origin: if user_glassdoor.is_some() { "personal" } else if manual_glassdoor.is_some() { "manual" } else { "feed" },
+        })
+    }
+
+    let composite: Option<f64> = if kununu is .Some(k) && glassdoor is .Some(g) {
+        .Some(std.f64.round((k * 0.55 + g * 0.45) * 10.0) / 10.0)
+    } else if kununu.is_some() {
+        kununu
+    } else {
+        glassdoor
+    }
+
+    let (tier, tier_label) = match composite {
+        .Some(c) if c >= 4.0 => ("strong", "Strong reputation"),
+        .Some(c) if c >= 3.5 => ("solid", "Solid reputation"),
+        .Some(_) => ("mixed", "Mixed reviews"),
+        .None => ("unrated", "Unrated"),
+    }
+
+    let confidence = if sources.len() >= 2 {
+        "Multi-source"
+    } else if sources.len() == 1 {
+        if sources[0].origin == "personal" { "Personal log" } else { "Single-source" }
+    } else {
+        "No public score yet"
+    }
+
+    let has_user = user_kununu.is_some() || user_glassdoor.is_some() || user_salary.is_some() || !notes.is_empty()
+
+    CompanyReviews {
+        kununu,
+        kununu_reviews: cache_kununu_reviews,
+        glassdoor,
+        reported_salary,
+        composite,
+        sources,
+        tier,
+        tier_label,
+        confidence,
+        notes,
+        has_user_override: has_user,
+        links: build_company_research_links(company_name),
+    }
+}
